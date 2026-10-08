@@ -14,7 +14,7 @@ side.
 """
 
 # Load the conserved quantities log file
-log_file = 'conserved_quantities_iron_small.log'
+log_file = 'conserved_quantities_iron_corr_spline.log'
 if not os.path.exists(log_file):
     raise FileNotFoundError(f'Log file {log_file} not found.')
 column_names = [
@@ -59,7 +59,7 @@ ax2.set_title('Total Energy Conservation', fontsize=27)
 ax2.legend(fontsize=16)
 ax2.grid(True)
 
-output_file = 'energy_angular_momentum_conservation.png'
+output_file = 'energy_angular_momentum_conservation_iron_corr.png'
 plt.tight_layout()
 plt.savefig(output_file, dpi=300, bbox_inches='tight')
 print(f'Plot saved to {output_file}')

@@ -44,6 +44,7 @@ __device__ int calculate_all_eigenvalues(double M[DIM][DIM], double eigenvals[DI
 __device__ int invertMatrix(double *m, double *inverted);
 __device__ void multiply_matrix(double a[DIM][DIM], double b[DIM][DIM], double c[DIM][DIM]);
 __device__ void copy_matrix(double src[DIM][DIM], double dst[DIM][DIM]);
+__device__ void symmetrizeMatrix(double A[DIM][DIM]);
 __device__ void identity_matrix(double a[DIM][DIM]);
 __device__ void transpose_matrix(double a[DIM][DIM]);
 __device__ int invert_svd_schaefer(double *Atmp, double *A_tmpinv, double threshold);

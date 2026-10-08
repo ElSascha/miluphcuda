@@ -4,13 +4,13 @@ import os
 # =========================
 # Setup
 # =========================
-dir_name = "data_basalt_corr_sml_23"
+dir_name = "data_basalt_corr"
 file_name = "balls.0000"
 
 radius = 1.0
 dx = 0.07
 density = 2.86e3
-collision_velocity = 1.0
+collision_velocity = 2.0
 
 m = density * dx**3
 
@@ -56,9 +56,9 @@ v2[:, 0] = -collision_velocity / 2.0
 # =========================
 mass = np.full(npart, m)
 rho = np.full(npart, density)
-material = np.zeros(npart, dtype=int)
-energy = np.zeros(npart)
-smoothing_length = np.full(npart, dx * 2.3) # Bspline Kernel 
+material = np.ones(npart, dtype=int)
+energy = np.zeros(npart) # Internal energy
+smoothing_length = np.full(npart, dx * 2.4) # Bspline Kernel 
 stress = np.zeros((npart, 9))
 
 p1 = np.c_[x1, v1, mass, rho, smoothing_length, material,  stress]

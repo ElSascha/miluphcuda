@@ -2,8 +2,8 @@ import numpy as np
 import h5py
 import matplotlib.pyplot as plt
 import os
-import shutil
-import subprocess
+import argparse
+import re
 import matplotlib
 matplotlib.use('Agg')
 
@@ -28,19 +28,61 @@ def _infer_spacing(coords):
     hist, bins = np.histogram(diffs, bins=100)
     return bins[np.argmax(hist)]
 
+parser = argparse.ArgumentParser(description='Generate movie frames from miluphcuda HDF5 output.')
+parser.add_argument(
+    '--start-frame',
+    type=int,
+    default=0,
+    help='First simulation frame to plot (default: 0).',
+)
+parser.add_argument(
+    '--file-prefix',
+    default='particles',
+    help='Prefix of HDF5 frame files (default: particles).',
+)
+parser.add_argument(
+    '--dt',
+    type=float,
+    default=0.00001,
+    help = 'Time step size (default: 0.00001).',
+)
+parser.add_argument(
+    '--data-dir',
+    default='data_basalt_corr',
+    help='Directory containing HDF5 frame files (default: data_basalt_corr).',
+)
+parser.add_argument(
+    '--output-dir',
+    default='movie_frames',
+    help='Directory to save movie frames (default: movie_frames).',
+)
+args = parser.parse_args()
+if args.start_frame < 0:
+    parser.error('--start-frame must be non-negative')
+if not args.file_prefix:
+    parser.error('--file-prefix must not be empty')
+
 # Create output directory for frames
 script_dir = os.path.dirname(os.path.realpath(__file__))
-data_dir = os.path.join(script_dir, 'data_basalt_corr_vonmises')  # Adjust this path to your data directory
-output_dir = os.path.join(script_dir, 'movie_frames')
+data_dir = os.path.join(script_dir, args.data_dir)
+output_dir = os.path.join(script_dir, args.output_dir)
 os.makedirs(output_dir, exist_ok=True)
 # Find all HDF5 particle files
-particle_files = sorted([f for f in os.listdir(data_dir) if f.startswith('particles.') and f.endswith('.h5')])
+particle_files = []
+for filename in os.listdir(data_dir):
+    match = re.fullmatch(
+        rf'{re.escape(args.file_prefix)}\.(\d+)\.h5',
+        filename,
+    )
+    if match and int(match.group(1)) >= args.start_frame:
+        particle_files.append((int(match.group(1)), filename))
+particle_files.sort()
 
 # Determine axis limits from the first frame to use for all frames to KEEP ZOOM CONSTANT
 fixed_half_span = None
 
 if particle_files:
-    with h5py.File(os.path.join(data_dir, particle_files[0]), 'r') as f:
+    with h5py.File(os.path.join(data_dir, particle_files[0][1]), 'r') as f:
         pos = f['x'][:]
     if pos.ndim == 1:
         pos = pos.reshape(1, -1)
@@ -59,7 +101,7 @@ else:
     fixed_half_span = 1.0
 
 # Loop over each particle file and generate a plot
-for frame_idx, particle_file in enumerate(particle_files):
+for frame_number, particle_file in particle_files:
     with h5py.File(os.path.join(data_dir, particle_file), 'r') as f:
         pos = f['x'][:]
         rho = f['rho'][:]
@@ -80,44 +122,33 @@ for frame_idx, particle_file in enumerate(particle_files):
     y = pos[:, 1]
     z = pos[:, 2]
 
-    time_step_size = 0.001 # assuming constant time step size; adjust as needed
+    time_step_size = args.dt # assuming constant time step size; adjust as needed
 
     colors = np.linalg.norm(vel, axis=1)
     color_label = 'Velocity magnitude (m/s)'
 
-    fig = plt.figure(figsize=(12, 12)) # Use a square figure for better aspect ratio
+    fig = plt.figure(figsize=(8, 8)) # Use a square figure for better aspect ratio
     ax = fig.add_subplot(111, projection='3d')
-    sc = ax.scatter(x, y, z, c=colors, cmap='viridis', s=100)
-    ax.set_title(f'Particle velocity at t = {frame_idx * time_step_size:.3f} s', fontsize=50)
-    ax.set_xlabel('X (m)', fontsize=45, labelpad=60)
-    ax.set_ylabel('Y (m)', fontsize=45, labelpad=60)
-    ax.set_zlabel('Z (m)', fontsize=45, labelpad=60)
-
-    ax.yaxis.get_offset_text().set_fontsize(16)
-    ax.tick_params(axis='both', which='major', labelsize=35, pad=25)
+    sc = ax.scatter(x, y, z, c=colors, cmap='viridis', s=10)
     
-    # Set explicit ticks that avoid the very edges to prevent overlap
-    # Reduce number of ticks to prevent overlap with large font sizes
-    ticks = [0, 0.5, 1.0]
-    ax.set_xticks(ticks)
-    ax.set_yticks(ticks)
-    ax.set_zticks(ticks)
-    
+    ax.set_title(f'Particle velocity at t = {frame_number * time_step_size:.3f} s', fontsize=20)
+    ax.set_xlabel('X (m)', fontsize=18, labelpad=15)
+    ax.set_ylabel('Y (m)', fontsize=18, labelpad=15)
+    ax.set_zlabel('Z (m)', fontsize=18, labelpad=15)
+    ax.tick_params(axis='both', which='major', labelsize=16, pad=5)
     # make dynamic limits based on location of the particles
-    ax.set_xlim(0, 1)
-    ax.set_ylim(0, 1)
-    ax.set_zlim(0, 1)
+    ax.set_xlim(-3 , 3)
+    ax.set_ylim(-3 , 3)
+    ax.set_zlim(-3 , 3)
     ax.set_box_aspect([1,1,1])  # Set aspect ratio to be equal
-    cbar = plt.colorbar(sc, shrink=0.6, pad=0.2)
-    cbar.set_label(color_label, fontsize=45, labelpad=15)
-    cbar.ax.tick_params(labelsize=35)
-    
-    frame_filename = os.path.join(output_dir, f'frame_{frame_idx:04d}.png')
-    plt.savefig(frame_filename, dpi=80, bbox_inches='tight', pad_inches=1.0)
+    cbar = plt.colorbar(sc, shrink=0.6, pad=0.15)
+    cbar.set_label(color_label, fontsize=18, labelpad=10)
+    cbar.ax.tick_params(labelsize=16)
+    plt.tight_layout()
+    frame_filename = os.path.join(output_dir, f'frame_{frame_number:04d}.png')
+    plt.savefig(frame_filename, dpi=300)
     plt.close(fig)
-    
-    # Optimize the PNG when pngquant is installed.
-    if shutil.which("pngquant"):
-        subprocess.run(["pngquant", "--quality=60-80", "--ext", ".png", "--force", frame_filename], check=True)
-
-print(f'Generated {len(particle_files)} frames in directory: {output_dir}')
+print(
+    f'Generated {len(particle_files)} frames starting at frame '
+    f'{args.start_frame} in directory: {output_dir}'
+)

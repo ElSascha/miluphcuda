@@ -353,99 +353,99 @@ __device__ void symmetrizeMatrix(double A[DIM][DIM]) {
         }
 }
 
-__device__ int invert_svd(double *m, double *inverted, double threshold_svd) {
-    // SVD based matrix inversion for symmetric matrices by Sascha Eckstein
+__device__ int invert_svd(double *m, double *inverted, double relative_floor)
+{
     int i, j, k;
+
     double A[DIM][DIM];
     double V[DIM][DIM];
     double eigenvalues[DIM];
     double P[DIM][DIM];
 
-    // Load matrix into local memory
+    // Load matrix
     for (i = 0; i < DIM; i++) {
         for (j = 0; j < DIM; j++) {
             A[i][j] = m[i * DIM + j];
         }
     }
 
-    // Since m (and thus A) is symmetric for SPH tensor corrections,
-    // we can compute Eigenvalues and Eigenvectors directly on A.
-    // This avoids limiting precision by computing A^T * A.
+    // Enforce symmetry against round-off / accumulation errors
+    symmetrizeMatrix(A);
+
+    // Eigenvalue decomposition:
+    // A = V * diag(eigenvalues) * V^T
     calculate_all_eigenvalues(A, eigenvalues, V);
 
-    // Compute Pseudo-Inverse: M^+ = V * Sigma^-1 * V^T
-    // For a symmetric matrix, SVD singular values are abs(eigenvalues).
-    // The pseudo-inverse eigenvalues are 1/eigenvalue.
+    // Determine characteristic matrix scale
+    double lambda_max = 0.0;
 
+    for (k = 0; k < DIM; k++) {
+        if (!isfinite(eigenvalues[k])) {
+            // Invalid matrix -> identity fallback
+            for (i = 0; i < DIM; i++) {
+                for (j = 0; j < DIM; j++) {
+                    inverted[i * DIM + j] = (i == j) ? 1.0 : 0.0;
+                }
+            }
+            return 0;
+        }
+
+        lambda_max = fmax(lambda_max, fabs(eigenvalues[k]));
+    }
+
+    // Completely degenerate matrix
+    if (!(lambda_max > 0.0) || !isfinite(lambda_max)) {
+        for (i = 0; i < DIM; i++) {
+            for (j = 0; j < DIM; j++) {
+                inverted[i * DIM + j] = (i == j) ? 1.0 : 0.0;
+            }
+        }
+        return 0;
+    }
+
+    // Relative eigenvalue floor
+    double lambda_floor = relative_floor * lambda_max;
+
+    // Reconstruct regularized inverse
     for (i = 0; i < DIM; i++) {
         for (j = 0; j < DIM; j++) {
             P[i][j] = 0.0;
         }
     }
 
-    int used_eigenvalues = 0;
+    int regularized_modes = 0;
 
-#if USE_ALL_EIGENVALUES
     for (k = 0; k < DIM; k++) {
-        double ev = eigenvalues[k];
-        // Threshold check on absolute value of eigenvalue (singular value)
-        if (fabs(ev) > threshold_svd) {
-            used_eigenvalues++;
-            double inv_ev = 1.0 / ev;
-            for (i = 0; i < DIM; i++) {
-                for (j = 0; j < DIM; j++) {
-                    P[i][j] += inv_ev * V[i][k] * V[j][k];
-                }
+
+        double lambda = eigenvalues[k];
+
+        // Spectral regularization
+        if (lambda < lambda_floor) {
+            lambda = lambda_floor;
+            regularized_modes++;
+        }
+
+        double inv_lambda = 1.0 / lambda;
+
+        for (i = 0; i < DIM; i++) {
+            for (j = 0; j < DIM; j++) {
+                P[i][j] +=
+                    inv_lambda *
+                    V[i][k] *
+                    V[j][k];
             }
         }
     }
-#elif USE_ONLY_RELIABLE_EIGENVALUES
-    double sigma_max = 0.0;
-    for (k = 0; k < DIM; k++)
-        sigma_max = fmax(sigma_max, fabs(eigenvalues[k]));
 
-    // Define relative thresholds for eigenvalue reliability
-    // Eigenvalues below rel_low * sigma_max are considered unreliable and ignored.
-    // Eigenvalues above rel_high * sigma_max are considered reliable and fully used.
-    // Eigenvalues in between are blended linearly.
-    // This approach allows for a smooth transition between ignoring and fully using eigenvalues based on their relative magnitude.
-    // The choice of rel_low and rel_high can be tuned based on the specific application and the expected range of eigenvalues.
-    const double rel_low  = 1e-3;
-    const double rel_high = 1e-1;
-
-    for (k = 0; k < DIM; k++) {
-        double ev = eigenvalues[k];
-        double rel = (sigma_max > 0.0) ? fabs(ev) / sigma_max : 0.0;
-
-        double w;
-        if (rel <= rel_low) {
-            w = 0.0;
-        } else if (rel >= rel_high) {
-            w = 1.0;
-        } else {
-            w = (rel - rel_low) / (rel_high - rel_low);
-        }
-        if (w > 0.0) used_eigenvalues++;
-
-        double inv_ev_full = (fabs(ev) > 0.0) ? 1.0/ev : 0.0;
-        double inv_ev_blended = w * inv_ev_full + (1.0 - w) * 1.0;
-
-        for (i = 0; i < DIM; i++)
-            for (j = 0; j < DIM; j++)
-                P[i][j] += inv_ev_blended * V[i][k] * V[j][k];
-    }
-#else
-#error choose between USE_ALL_EIGENVALUES or USE_ONLY_RELIABLE_EIGENVALUES in linalg.cu
-#endif
-
-    // Store result
-    // For symmetric matrices, the result P is already the inverse.
+    // Store inverse
     for (i = 0; i < DIM; i++) {
         for (j = 0; j < DIM; j++) {
             inverted[i * DIM + j] = P[i][j];
         }
     }
-    return used_eigenvalues;
+
+    // Return number of regularized eigenmodes
+    return regularized_modes;
 }
 
 // cms invert matrix using SVD, tests by Sascha show better stability

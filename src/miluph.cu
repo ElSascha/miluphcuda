@@ -264,6 +264,13 @@ static void print_compile_information(void)
 #else
     strcpy(yesno, "no");
 #endif
+#if USE_MASS_WEIGHTED_DIFF
+    strcpy(yesno, "yes");
+#else
+    strcpy(yesno, "no");
+#endif
+    fprintf(stdout, "Using mass weighted difference formula:\t  %s\n", yesno);
+
     fprintf(stdout, "Using SPH representation of momentum and energy conservation version: \t"
 #if SPH_EQU_VERSION == 1
                         "1"

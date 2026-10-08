@@ -36,17 +36,15 @@
 // Ren et al. weighted kgc scheme // EXPERIMENTAL, DO NOT USE or check your results CAREFULLY.... C-A-R-E-F-U-L-L-Y
 #define USE_WEIGHTED_KERNEL_GRADIENT_CORRECTION_SCHEME 0
 
-
-// for interaction partners less than this value, the tensorial correction matrix
-// will be set to the identity matrix (-> disabling the correction factors)
-#define MIN_NUMBER_OF_INTERACTIONS_FOR_TENSORIAL_CORRECTION_TO_WORK 0
-
 // Additional safety: even if the moment matrix is formally full-rank, it can be
 // extremely ill-conditioned near free surfaces/contact, producing a huge inverse
 // and injecting unphysical torque. Clamp overly large correction matrices.
 // This is a soft clamp, so that the gradient direction is not destroyed abruptly.
-#define MAX_ABS_TENSORIAL_CORRECTION_ENTRY 30.0
-
+#define KGC_LMIN_LO     0.01
+#define KGC_LMIN_HI     10.0
+#define KGC_MAX_COND    50.0
+#define KGC_MAX_ENTRY   5.0
+#define KGC_MIN_NEIGH   (2*DIM)
 
 
 
@@ -443,72 +441,65 @@ __global__ void CalcDivvandCurlv(int *interactions)
             for (d = 0; d < DIM; d++) {
                 r += dx[d]*dx[d];
             }
-            r = sqrt(r);
-            /* divv */
-            for (d = 0; d < DIM; d++) {
-#if TENSORIAL_CORRECTION
-                for (dd = 0; dd < DIM; dd++) {
-                    divv += p.m[j]/p.rho[i] * (vj[d] - vi[d]) * p_rhs.tensorialCorrectionMatrix[i*DIM*DIM+d*DIM+dd] * dWdx[dd];
-                }
+                        r = sqrt(r);
+
+            /* 1. Vorab-Berechnung des physikalischen Vorfaktors */
+#if USE_MASS_WEIGHTED_DIFF
+            double prefactor = p.m[j] / p.rho[i];
 #else
-                divv += p.m[j]/p.rho[i] * (vj[d] - vi[d]) * dWdx[d];
+            double prefactor = p.m[j] / p.rho[j];
 #endif
 
+            /* 2. Einmalige Anwendung der Tensorkorrektur auf den Gradienten */
+#if TENSORIAL_CORRECTION
+            double dWdx_corr[DIM];
+            for (d = 0; d < DIM; d++) {
+                dWdx_corr[d] = 0.0;
+                for (dd = 0; dd < DIM; dd++) {
+                    dWdx_corr[d] += p_rhs.tensorialCorrectionMatrix[i*DIM*DIM+d*DIM+dd] * dWdx[dd];
+                }
             }
-            /* curlv */
+#endif
+
+            /* 3. divv (Divergenz) */
+            for (d = 0; d < DIM; d++) {
+#if TENSORIAL_CORRECTION
+                divv += prefactor * (vj[d] - vi[d]) * dWdx_corr[d];
+#else
+                divv += prefactor * (vj[d] - vi[d]) * dWdx[d];
+#endif
+            }
+
+            /* 4. curlv (Rotation) */
 #if (DIM == 1 && BALSARA_SWITCH)
 #error unset BALSARA SWITCH in 1D
 #elif DIM == 2
 # if TENSORIAL_CORRECTION
-            double dWdx_corr_i[DIM];
-            for (int d = 0; d < DIM; d++) {
-                dWdx_corr_i[d] = 0.0;
-                for (int dd = 0; dd < DIM; dd++) {
-                     dWdx_corr_i[d] += p_rhs.tensorialCorrectionMatrix[i*DIM*DIM+d*DIM+dd] * dWdx[dd];
-                }
-            }
-            curlv[0] += p.m[j]/p.rho[i] * ((vi[0] - vj[0]) * dWdx_corr_i[1]
-                        - (vi[1] - vj[1]) * dWdx_corr_i[0]);
-            curlv[1] = 0;
+            curlv[0] += prefactor * ((vj[0] - vi[0]) * dWdx_corr[1] - (vj[1] - vi[1]) * dWdx_corr[0]);
 # else
-            curlv[0] += p.m[j]/p.rho[i] * ((vi[0] - vj[0]) * dWdx[1]
-                        - (vi[1] - vj[1]) * dWdx[0]);
-            curlv[1] = 0;
+            curlv[0] += prefactor * ((vj[0] - vi[0]) * dWdx[1] - (vj[1] - vi[1]) * dWdx[0]);
 # endif
+            curlv[1] = 0;
 #elif DIM == 3
 # if TENSORIAL_CORRECTION
-            double dWdx_corr_i[DIM];
-            for (int d = 0; d < DIM; d++) {
-                dWdx_corr_i[d] = 0.0;
-                for (int dd = 0; dd < DIM; dd++) {
-                     dWdx_corr_i[d] += p_rhs.tensorialCorrectionMatrix[i*DIM*DIM+d*DIM+dd] * dWdx[dd];
-                }
-            }
-
-            // difference form with Bi, mirrors divv's own convention above;
-            // reduces exactly to the uncorrected branch when Bi = I
-            curlv[0] += p.m[j]/p.rho[i] * ((vi[1] - vj[1]) * dWdx_corr_i[2]
-                        - (vi[2] - vj[2]) * dWdx_corr_i[1]);
-            curlv[1] += p.m[j]/p.rho[i] * ((vi[2] - vj[2]) * dWdx_corr_i[0]
-                        - (vi[0] - vj[0]) * dWdx_corr_i[2]);
-            curlv[2] += p.m[j]/p.rho[i] * ((vi[0] - vj[0]) * dWdx_corr_i[1]
-                        - (vi[1] - vj[1]) * dWdx_corr_i[0]);
+            curlv[0] += prefactor * ((vj[1] - vi[1]) * dWdx_corr[2] - (vj[2] - vi[2]) * dWdx_corr[1]);
+            curlv[1] += prefactor * ((vj[2] - vi[2]) * dWdx_corr[0] - (vj[0] - vi[0]) * dWdx_corr[2]);
+            curlv[2] += prefactor * ((vj[0] - vi[0]) * dWdx_corr[1] - (vj[1] - vi[1]) * dWdx_corr[0]);
 # else
-            curlv[0] += p.m[j]/p.rho[i] * ((vi[1] - vj[1]) * dWdx[2]
-                        - (vi[2] - vj[2]) * dWdx[1]);
-            curlv[1] += p.m[j]/p.rho[i] * ((vi[2] - vj[2]) * dWdx[0]
-                        - (vi[0] - vj[0]) * dWdx[2]);
-            curlv[2] += p.m[j]/p.rho[i] * ((vi[0] - vj[0]) * dWdx[1]
-                        - (vi[1] - vj[1]) * dWdx[0]);
+            curlv[0] += prefactor * ((vj[1] - vi[1]) * dWdx[2] - (vj[2] - vi[2]) * dWdx[1]);
+            curlv[1] += prefactor * ((vj[2] - vi[2]) * dWdx[0] - (vj[0] - vi[0]) * dWdx[2]);
+            curlv[2] += prefactor * ((vj[0] - vi[0]) * dWdx[1] - (vj[1] - vi[1]) * dWdx[0]);
 # endif
 #endif
-        }
+        } // end of interaction partner loop
+
+        /* Global memory assignment */
         for (d = 0; d < DIM; d++) {
             p_rhs.curlv[i*DIM+d] = curlv[d];
         }
-            p_rhs.divv[i] = divv;
-    }
-}
+        p_rhs.divv[i] = divv;
+    } // End of for (i = threadIdx.x + blockIdx.x * blockDim.x; i < numParticles; i += inc)
+} // End of CalcDivvandCurlv
 #endif // (NAVIER_STOKES || BALSARA_SWITCH || INVISCID_SPH || INTEGRATE_ENERGY)
 
 #if SHEPARD_CORRECTION
@@ -622,31 +613,102 @@ __global__ void tensorialCorrection(int *interactions)
 #else
             kernel(&W, dWdx, &dWdr, dr, p.h[i]);
 #endif
-
+#if  USE_MASS_WEIGHTED_DIFF
+            double prefactor = p.m[j];
+#else
+            double prefactor = p.m[j]/p.rho[j];
+#endif // USE_MASS_WEIGHTED_DIFF
             for (d = 0; d < DIM; d++) {
                 for (dd = 0; dd < DIM; dd++) {
-                    corrmatrix[d*DIM+dd] -= p.m[j]/p.rho[j] * dr[d] * dWdx[dd]; // rho[i] too match rdot edot 
+                    corrmatrix[d*DIM+dd] -= prefactor * dr[d] * dWdx[dd]; 
                 }
             }
-        } // end loop over interaction partners 
-
+}// end loop over interaction partners 
 #if USE_OLDSCHOOL_KERNEL_GRADIENT_CORRECTION_SCHEME
-        rv = invert_svd(corrmatrix, matrix, 1e-8);
+        rv = invert_svd(corrmatrix, matrix, 1e-3);
+  
 
-        double max_entry = 0.0;
+{
+    double Asym[DIM][DIM];
+    double Vtmp[DIM][DIM];
+    double ev[DIM];
+
+    // Copy and symmetrize moment matrix
+    for (d = 0; d < DIM; d++)
+        for (dd = 0; dd < DIM; dd++)
+            Asym[d][dd] = corrmatrix[d*DIM + dd];
+
+    symmetrizeMatrix(Asym);
+
+    // Eigenvalue analysis of the moment matrix
+    int jacobi_it = calculate_all_eigenvalues(Asym, ev, Vtmp);
+
+    double lmin = 1e300;
+    double lmax = 0.0;
+    bool bad = false;
+
+    for (d = 0; d < DIM; d++) {
+        if (!isfinite(ev[d])) {
+            bad = true;
+            break;
+        }
+
+        lmin = fmin(lmin, ev[d]);
+        lmax = fmax(lmax, ev[d]);
+    }
+
+    // Basic validity
+    if (!(lmax > 0.0) || !isfinite(lmax) ||
+        !isfinite(lmin)) {
+        bad = true;
+    }
+
+    double cond = (lmin > 0.0)
+                ? lmax / lmin
+                : INFINITY;
+
+    // Check inverse for numerical pathologies
+    double max_entry = 0.0;
+
+    for (d = 0; d < DIM*DIM; d++) {
+        if (!isfinite(matrix[d])) {
+            bad = true;
+            break;
+        }
+
+        max_entry = fmax(max_entry, fabs(matrix[d]));
+    }
+
+    // Hard fallback for genuinely invalid configurations
+    if (bad ||
+        k < KGC_MIN_NEIGH ||
+        lmin <= 0.0 ||
+        cond > KGC_MAX_COND ||
+        max_entry > KGC_MAX_ENTRY) {
+
+        for (d = 0; d < DIM*DIM; d++)
+            matrix[d] = (d % (DIM+1) == 0) ? 1.0 : 0.0;
+
+    } else {
+
+        // Smoothly reduce correction when the weakest direction
+        // becomes poorly represented.
+        double w =
+            (lmin - KGC_LMIN_LO) /
+            (KGC_LMIN_HI - KGC_LMIN_LO);
+
+        w = fmin(1.0, fmax(0.0, w));
+
         for (d = 0; d < DIM*DIM; d++) {
-            max_entry = fmax(max_entry, fabs(matrix[d]));
-        }
+            double id = (d % (DIM+1) == 0) ? 1.0 : 0.0;
 
-        // if the matrix is rank-deficient or ill-conditioned, fall back to identity
-        // this is a hard fallback, but it is better than producing unphysical torque
-        // the threshold is arbitrary, but it should be small enough to catch ill-conditioned matrices
-        if (isnan(max_entry) || isinf(max_entry) || rv == 0) {
-            for (d = 0; d < DIM*DIM; d++) {
-                double w = fmin(1.0, MAX_ABS_TENSORIAL_CORRECTION_ENTRY / max_entry);
-                matrix[d] = w * matrix[d] + (1.0 - w) * (double)(d % (DIM+1) == 0);
-            }
+            matrix[d] =
+                w * matrix[d] +
+                (1.0 - w) * id;
         }
+    }
+}
+    
 
 #elif USE_WEIGHTED_KERNEL_GRADIENT_CORRECTION_SCHEME // following Ren et al. https://arxiv.org/abs/2304.14865
         // invert the moment matrix (corrmatrix) into matrix

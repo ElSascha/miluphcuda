@@ -36,6 +36,9 @@
 #include "xsph.h"
 #include "aneos.h"
 #include "linalg.h"
+#if MURDOCH_ENVELOPE
+#include "murdoch_envelope.h"
+#endif
 #include "density.h"
 #include "rhs.h"
 #include "viscosity.h"
@@ -66,6 +69,12 @@ double *matFastRhoLimit_d;
 int *matFastSwitched_d;
 #endif
 
+#if VIRTUAL_WALLS
+int *matWallType_d;
+double *matWallNormal_d;
+double *matWallGravity_d;
+#endif
+
 
 double *matInternalFriction_d;
 double *matInternalFrictionDamaged_d;
@@ -85,6 +94,11 @@ double *matRhoLimit_d;
 double *matN_d;
 double *matCohesion_d;
 double *matCohesionDamaged_d;
+double *matTensilePressureLimit_d;
+#if MURDOCH_ENVELOPE
+double *matMurdochDtan_d;
+double *matMurdochSigmaH_d;
+#endif
 double *matFrictionAngle_d;
 double *matFrictionAngleDamaged_d;
 double *matAlphaPhi_d;
@@ -204,7 +218,7 @@ double rhomin;
 double emin;
 double damagemin;
 double alphamin;
-double betamin;
+double av_alphamin;
 double alpha_epspormin;
 double epsilon_vmin;
 __device__ double Smin_d;
@@ -212,7 +226,7 @@ __device__ double rhomin_d;
 __device__ double emin_d;
 __device__ double damagemin_d;
 __device__ double alphamin_d;
-__device__ double betamin_d;
+__device__ double av_alphamin_d;
 __device__ double alpha_epspormin_d;
 __device__ double epsilon_vmin_d;
 __device__ double maxpressureDiff = 0.0;
@@ -301,6 +315,12 @@ __constant__ double *matFastRhoLimit;
 __constant__ int *matFastSwitched;
 #endif
 
+#if VIRTUAL_WALLS
+__constant__ int *matWallType;
+__constant__ double *matWallNormal;
+__constant__ double *matWallGravity;
+#endif
+
 
 __constant__ int *materialId;
 __constant__ double *matRhoLimit;
@@ -308,6 +328,11 @@ __constant__ double *matIsothermalSoundSpeed;
 __constant__ double *matN;
 __constant__ double *matCohesion;
 __constant__ double *matCohesionDamaged;
+__constant__ double *matTensilePressureLimit;
+#if MURDOCH_ENVELOPE
+__constant__ double *matMurdochDtan;      // tan(phi_0) - tan(phi_inf)
+__constant__ double *matMurdochSigmaH;    // sigma_h
+#endif
 __constant__ double *matFrictionAngle;
 __constant__ double *matFrictionAngleDamaged;
 __constant__ double *matAlphaPhi;
@@ -341,6 +366,22 @@ int numberOfMaterials;
 double grav_const;
 __device__ double gravConst;
 
+
+#if VIRTUAL_WALLS
+/* element i of a libconfig array as double, written with or without a decimal point */
+static double config_number_elem(const config_setting_t *array, int i)
+{
+    const config_setting_t *elem = config_setting_get_elem(array, i);
+
+    if (elem == NULL)
+        return 0.0;
+    if (config_setting_type(elem) == CONFIG_TYPE_INT)
+        return (double) config_setting_get_int(elem);
+    if (config_setting_type(elem) == CONFIG_TYPE_INT64)
+        return (double) config_setting_get_int64(elem);
+    return config_setting_get_float(elem);
+}
+#endif
 
 
 void transferMaterialsToGPU()
@@ -479,12 +520,25 @@ void transferMaterialsToGPU()
         }
 #endif
 
+#if VIRTUAL_WALLS
+        /* wall type 0: no wall; normal and gravity: DIM components per material */
+        int *wall_type = (int*)calloc(numberOfElements, sizeof(int));
+        double *wall_normal = (double*)calloc(numberOfElements*DIM, sizeof(double));
+        double *wall_gravity = (double*)calloc(numberOfElements*DIM, sizeof(double));
+#endif
+
 
         double *yield_stress = (double*)calloc(numberOfElements, sizeof(double));
         double *internal_friction = (double*)calloc(numberOfElements, sizeof(double));
         double *internal_friction_damaged = (double*)calloc(numberOfElements, sizeof(double));
         double *cohesion = (double*)calloc(numberOfElements, sizeof(double));
         double *cohesion_damaged = (double*)calloc(numberOfElements, sizeof(double));
+        double *tensile_pressure_limit = (double*)calloc(numberOfElements, sizeof(double));
+#if MURDOCH_ENVELOPE
+        double *friction_angle_low_pressure = (double*)calloc(numberOfElements, sizeof(double));
+        double *murdoch_sigma_h = (double*)calloc(numberOfElements, sizeof(double));
+        double *murdoch_dtan = (double*)calloc(numberOfElements, sizeof(double));
+#endif
         double *friction_angle = (double*)calloc(numberOfElements, sizeof(double));
         double *friction_angle_damaged = (double*)calloc(numberOfElements, sizeof(double));
         double *alpha_phi = (double*)calloc(numberOfElements, sizeof(double));
@@ -616,7 +670,13 @@ void transferMaterialsToGPU()
                 exit(EXIT_FAILURE);
             }
             config_setting_lookup_float(subset, "polytropic_K", &polytropic_K[ID]);
-            config_setting_lookup_float(subset, "polytropic_gamma", &polytropic_gamma[ID]);
+            if (config_setting_lookup_float(subset, "polytropic_gamma", &polytropic_gamma[ID])
+                    && eos[ID] == EOS_TYPE_TILLOTSON && polytropic_gamma[ID] <= 1.0) {
+                fprintf(stderr, "Error. polytropic_gamma = %e for Tillotson material with ID %d. For Tillotson it "
+                        "enables the ideal gas law for e > 100 till_E_cv and has to be > 1. Remove it to use the "
+                        "Tillotson EOS throughout.\n", polytropic_gamma[ID], ID);
+                exit(EXIT_FAILURE);
+            }
             config_setting_lookup_float(subset, "isothermal_soundspeed", &isothermal_cs[ID]);
             config_setting_lookup_float(subset, "bulk_modulus", &bulk_modulus[ID]);
             config_setting_lookup_float(subset, "shear_modulus", &shear_modulus[ID]);
@@ -724,6 +784,15 @@ void transferMaterialsToGPU()
                 cs_solid[ID] = sqrt(bulk_modulus[ID] / rho_0[ID]);
             }
             config_setting_lookup_int(subset, "crushcurve_style", &crushcurve_style[ID]);
+            /* style 3 (experimental Malamud 2023 curve) has been removed, an unknown style would silently
+               disable compaction in calculatePressure() */
+            if ((eos[ID] == EOS_TYPE_JUTZI || eos[ID] == EOS_TYPE_JUTZI_MURNAGHAN || eos[ID] == EOS_TYPE_JUTZI_ANEOS)
+                    && crushcurve_style[ID] != 0 && crushcurve_style[ID] != 1 && crushcurve_style[ID] != 2
+                    && crushcurve_style[ID] != 4) {
+                fprintf(stderr, "Error. Material %d: crushcurve_style %d does not exist (available: 0, 1, 2, 4).\n",
+                        ID, crushcurve_style[ID]);
+                exit(1);
+            }
 #endif
 #if SIRONO_POROSITY
             config_setting_lookup_float(subset, "porsirono_K_0", &porsirono_K_0[ID]);
@@ -768,8 +837,49 @@ void transferMaterialsToGPU()
             }
             config_setting_lookup_float(subset, "cohesion", &cohesion[ID]);
             config_setting_lookup_float(subset, "cohesion_damaged", &cohesion_damaged[ID]);
-            config_setting_lookup_float(subset, "friction_angle", &friction_angle[ID]);
-            config_setting_lookup_float(subset, "friction_angle_damaged", &friction_angle_damaged[ID]);
+            /* optional: residual tensile strength (max. negative pressure) of damaged material, independent of
+             * the yield strength; default 0 -> negative pressure of damaged material capped at -cohesion_damaged */
+            if (!config_setting_lookup_float(subset, "tensile_pressure_limit", &tensile_pressure_limit[ID]))
+                tensile_pressure_limit[ID] = 0.0;
+            if (tensile_pressure_limit[ID] < 0.0) {
+                fprintf(stderr, "Error: tensile_pressure_limit must be >= 0 (a magnitude in Pa), material %d.\n", ID);
+                exit(1);
+            }
+            /* internal friction: either as angle (friction_angle, in rad) or directly as coefficient
+             * (friction_coefficient = tan(friction_angle)), e.g., mu_i, mu_d from Collins et al. (2004) or iSALE
+             * (fricint, fricdam), but not both. Internally always stored as angle. Note that all pressure-dependent
+             * yield strengths in miluphcuda are compared to sqrt(J2), see parameter.h. */
+            {
+                double mu_tmp;
+                int has_angle = config_setting_lookup_float(subset, "friction_angle", &friction_angle[ID]);
+                if (config_setting_lookup_float(subset, "friction_coefficient", &mu_tmp)) {
+                    if (has_angle) {
+                        fprintf(stderr, "Error: material %d: set either friction_angle or friction_coefficient, not both.\n", ID);
+                        exit(1);
+                    }
+                    if (mu_tmp < 0.0) {
+                        fprintf(stderr, "Error: material %d: friction_coefficient must be >= 0.\n", ID);
+                        exit(1);
+                    }
+                    friction_angle[ID] = atan(mu_tmp);
+                }
+                has_angle = config_setting_lookup_float(subset, "friction_angle_damaged", &friction_angle_damaged[ID]);
+                if (config_setting_lookup_float(subset, "friction_coefficient_damaged", &mu_tmp)) {
+                    if (has_angle) {
+                        fprintf(stderr, "Error: material %d: set either friction_angle_damaged or friction_coefficient_damaged, not both.\n", ID);
+                        exit(1);
+                    }
+                    if (mu_tmp < 0.0) {
+                        fprintf(stderr, "Error: material %d: friction_coefficient_damaged must be >= 0.\n", ID);
+                        exit(1);
+                    }
+                    friction_angle_damaged[ID] = atan(mu_tmp);
+                }
+            }
+            if (friction_angle[ID] < 0.0 || friction_angle[ID] >= 0.5*M_PI || friction_angle_damaged[ID] < 0.0 || friction_angle_damaged[ID] >= 0.5*M_PI) {
+                fprintf(stderr, "Error: material %d: friction angles must be in [0, pi/2) rad (note: in rad, not degrees).\n", ID);
+                exit(1);
+            }
             config_setting_lookup_float(subset, "melt_energy", &melt_energy[ID]);
 #if DIM == 2
             alpha_phi[ID] = tan(friction_angle[ID]) / sqrt(9 + 12*tan(friction_angle[ID])*tan(friction_angle[ID]));
@@ -781,6 +891,58 @@ void transferMaterialsToGPU()
             /* internal friction coefficient (normally \mu) is tan of angle of internal friction */
             internal_friction[ID] = tan(friction_angle[ID]);
             internal_friction_damaged[ID] = tan(friction_angle_damaged[ID]);
+#if MURDOCH_ENVELOPE
+            /* nonlinear failure envelope (Murdoch et al. 2026): friction_angle = phi_inf, friction_angle_low_pressure
+             * = phi_0 >= phi_inf (default: phi_inf, i.e. linear Mohr-Coulomb), sigma_h > 0 if phi_0 > phi_inf */
+            if (!config_setting_lookup_float(subset, "friction_angle_low_pressure", &friction_angle_low_pressure[ID]))
+                friction_angle_low_pressure[ID] = friction_angle[ID];
+            if (!config_setting_lookup_float(subset, "sigma_h", &murdoch_sigma_h[ID]))
+                murdoch_sigma_h[ID] = 0.0;
+            if (friction_angle[ID] < 0.0 || friction_angle_low_pressure[ID] < friction_angle[ID]
+                    || friction_angle_low_pressure[ID] >= 0.5*M_PI) {
+                fprintf(stderr, "Error: MURDOCH_ENVELOPE requires 0 <= friction_angle <= friction_angle_low_pressure "
+                        "< pi/2 (radians), material %d: friction_angle = %g, friction_angle_low_pressure = %g.\n",
+                        ID, friction_angle[ID], friction_angle_low_pressure[ID]);
+                exit(1);
+            }
+            if (cohesion[ID] < 0.0) {
+                fprintf(stderr, "Error: MURDOCH_ENVELOPE requires cohesion >= 0, material %d.\n", ID);
+                exit(1);
+            }
+            murdoch_dtan[ID] = tan(friction_angle_low_pressure[ID]) - tan(friction_angle[ID]);
+            if (murdoch_dtan[ID] > 0.0 && murdoch_sigma_h[ID] <= 0.0) {
+                fprintf(stderr, "Error: MURDOCH_ENVELOPE with friction_angle_low_pressure > friction_angle requires "
+                        "sigma_h > 0 (in Pa), material %d.\n", ID);
+                exit(1);
+            }
+            if (murdoch_dtan[ID] > 0.0 && murdoch_min_dg(cohesion[ID], internal_friction[ID], murdoch_dtan[ID],
+                                                         murdoch_sigma_h[ID]) <= 0.0) {
+                fprintf(stderr, "Error: MURDOCH_ENVELOPE, material %d: the envelope is curved too strongly for its "
+                        "cohesion (cohesion/sigma_h = %g, phi_inf = %g deg, phi_0 = %g deg), the touching point of the "
+                        "Mohr circle would not be unique (see include/murdoch_envelope.h). Use a smaller "
+                        "cohesion/sigma_h or a smaller phi_0.\n", ID, cohesion[ID]/murdoch_sigma_h[ID],
+                        friction_angle[ID]*180.0/M_PI, friction_angle_low_pressure[ID]*180.0/M_PI);
+                exit(1);
+            }
+            if (murdoch_dtan[ID] <= 0.0) {
+                murdoch_dtan[ID] = 0.0;
+                murdoch_sigma_h[ID] = 0.0;
+            }
+            /* Lundborg saturation y_p0 + d/(1 + d/(yield_stress - y_p0)) needs yield_stress > y_p0 = Y(p = 0),
+             * otherwise the yield strength exceeds the envelope, diverges and becomes negative. Materials without any
+             * strength (c = 0, friction_angle = 0) are exempt, their yield strength is zero anyway. */
+            {
+                double y_p0 = murdoch_yield_strength(0.0, cohesion[ID], internal_friction[ID], murdoch_dtan[ID],
+                                                     murdoch_sigma_h[ID]);
+                if ((cohesion[ID] > 0.0 || internal_friction[ID] + murdoch_dtan[ID] > 0.0)
+                        && !(yield_stress[ID] > y_p0)) {
+                    fprintf(stderr, "Error: MURDOCH_ENVELOPE, material %d: yield_stress = %g must be larger than "
+                            "Y(p = 0) = cohesion cos(phi_0) = %g (Lundborg saturation; use e.g. 1e20 for none).\n",
+                            ID, yield_stress[ID], y_p0);
+                    exit(1);
+                }
+            }
+#endif
 #if SOLID
             young_modulus[ID] = 9.0*bulk_modulus[ID]*shear_modulus[ID]/(3.0*bulk_modulus[ID]+shear_modulus[ID]);
 #endif
@@ -845,6 +1007,7 @@ void transferMaterialsToGPU()
             // read energy_floor or set to -inf
             if (!config_setting_lookup_float(material, "energy_floor", &energy_floor[ID])) {
                 energy_floor[ID] = -1e30;
+            }
 #if FAST_INTEGRATION_SCHEME
                 /* Optional block for the fast integration scheme. The sentinels were already set
                 right after the allocation, so we only overwrite them if the block is present. */
@@ -905,7 +1068,59 @@ void transferMaterialsToGPU()
                     }
                 }
 #endif
+
+#if VIRTUAL_WALLS
+            /* optional block: the particles of this material are a fixed wall, see VIRTUAL_WALLS in parameter.h */
+            config_setting_t *wall_set, *vec;
+            if ((wall_set = config_setting_get_member(material, "wall"))) {
+                double norm = 0.0;
+
+                if (!config_setting_lookup_int(wall_set, "type", &wall_type[ID])
+                        || (wall_type[ID] != 1 && wall_type[ID] != 2)) {
+                    fprintf(stderr, "Error. 'wall' of material %d needs 'type' = 1 (no-slip) or 2 (free-slip).\n", ID);
+                    exit(EXIT_FAILURE);
+                }
+                if ((vec = config_setting_get_member(wall_set, "normal"))) {
+                    if (config_setting_length(vec) != DIM) {
+                        fprintf(stderr, "Error. 'wall' of material %d: 'normal' needs %d components.\n", ID, DIM);
+                        exit(EXIT_FAILURE);
+                    }
+                    for (j = 0; j < DIM; j++) {
+                        wall_normal[ID*DIM+j] = config_number_elem(vec, j);
+                        norm += wall_normal[ID*DIM+j] * wall_normal[ID*DIM+j];
+                    }
+                    norm = sqrt(norm);
+                    if (norm > 0.0) {
+                        for (j = 0; j < DIM; j++)
+                            wall_normal[ID*DIM+j] /= norm;
+                    }
+                }
+                if (wall_type[ID] == 2 && !(norm > 0.0)) {
+                    fprintf(stderr, "Error. 'wall' of material %d: free-slip (type 2) needs the wall 'normal' "
+                                    "(pointing into the flow).\n", ID);
+                    exit(EXIT_FAILURE);
+                }
+                if ((vec = config_setting_get_member(wall_set, "gravity"))) {
+                    if (config_setting_length(vec) != DIM) {
+                        fprintf(stderr, "Error. 'wall' of material %d: 'gravity' needs %d components.\n", ID, DIM);
+                        exit(EXIT_FAILURE);
+                    }
+                    for (j = 0; j < DIM; j++)
+                        wall_gravity[ID*DIM+j] = config_number_elem(vec, j);
+                }
+                if (eos[ID] == EOS_TYPE_JUTZI || eos[ID] == EOS_TYPE_JUTZI_MURNAGHAN || eos[ID] == EOS_TYPE_JUTZI_ANEOS
+                        || eos[ID] == EOS_TYPE_IGNORE || density_via_kernel_sum[ID]) {
+                    fprintf(stderr, "Error. 'wall' of material %d: a wall material needs a non-porous eos and an "
+                                    "integrated density (no density_via_kernel_sum).\n", ID);
+                    exit(EXIT_FAILURE);
+                }
+                fprintf(stdout, "Material %d is a fixed wall (VIRTUAL_WALLS), %s, gravity for the pressure "
+                                "extrapolation:", ID, wall_type[ID] == 1 ? "no-slip" : "free-slip");
+                for (j = 0; j < DIM; j++)
+                    fprintf(stdout, " %g", wall_gravity[ID*DIM+j]);
+                fprintf(stdout, "\n");
             }
+#endif
 
         }  // loop over materials
 
@@ -975,6 +1190,20 @@ void transferMaterialsToGPU()
         cudaVerify(cudaMemset(matFastSwitched_d, 0, numberOfElements*sizeof(int)));
 #endif
 
+#if VIRTUAL_WALLS
+        cudaVerify(cudaMalloc((void **)&matWallType_d, numberOfElements*sizeof(int)));
+        cudaVerify(cudaMalloc((void **)&matWallNormal_d, numberOfElements*DIM*sizeof(double)));
+        cudaVerify(cudaMalloc((void **)&matWallGravity_d, numberOfElements*DIM*sizeof(double)));
+        cudaVerify(cudaMemcpy(matWallType_d, wall_type, numberOfElements*sizeof(int), cudaMemcpyHostToDevice));
+        cudaVerify(cudaMemcpy(matWallNormal_d, wall_normal, numberOfElements*DIM*sizeof(double),
+                    cudaMemcpyHostToDevice));
+        cudaVerify(cudaMemcpy(matWallGravity_d, wall_gravity, numberOfElements*DIM*sizeof(double),
+                    cudaMemcpyHostToDevice));
+        cudaVerify(cudaMemcpyToSymbol(matWallType, &matWallType_d, sizeof(void*)));
+        cudaVerify(cudaMemcpyToSymbol(matWallNormal, &matWallNormal_d, sizeof(void*)));
+        cudaVerify(cudaMemcpyToSymbol(matWallGravity, &matWallGravity_d, sizeof(void*)));
+#endif
+
 
         //begin of ANEOS allocations in (global) device memory (everything linearized)
         cudaVerify(cudaMalloc((void **)&aneos_n_rho_d, numberOfElements*sizeof(int)));
@@ -1022,6 +1251,11 @@ void transferMaterialsToGPU()
         cudaVerify(cudaMalloc((void **)&matN_d, numberOfElements*sizeof(double)));
         cudaVerify(cudaMalloc((void **)&matCohesion_d, numberOfElements*sizeof(double)));
         cudaVerify(cudaMalloc((void **)&matCohesionDamaged_d, numberOfElements*sizeof(double)));
+        cudaVerify(cudaMalloc((void **)&matTensilePressureLimit_d, numberOfElements*sizeof(double)));
+#if MURDOCH_ENVELOPE
+        cudaVerify(cudaMalloc((void **)&matMurdochDtan_d, numberOfElements*sizeof(double)));
+        cudaVerify(cudaMalloc((void **)&matMurdochSigmaH_d, numberOfElements*sizeof(double)));
+#endif
         cudaVerify(cudaMalloc((void **)&matFrictionAngle_d, numberOfElements*sizeof(double)));
         cudaVerify(cudaMalloc((void **)&matFrictionAngleDamaged_d, numberOfElements*sizeof(double)));
         cudaVerify(cudaMalloc((void **)&matAlphaPhi_d, numberOfElements*sizeof(double)));
@@ -1078,8 +1312,8 @@ void transferMaterialsToGPU()
         cudaMemcpy(pc_pointer, &damagemin, sizeof(double), cudaMemcpyHostToDevice);
         cudaGetSymbolAddress((void **)&pc_pointer, alphamin_d);
         cudaMemcpy(pc_pointer, &alphamin, sizeof(double), cudaMemcpyHostToDevice);
-        cudaGetSymbolAddress((void **)&pc_pointer, betamin_d);
-        cudaMemcpy(pc_pointer, &betamin, sizeof(double), cudaMemcpyHostToDevice);
+        cudaGetSymbolAddress((void **)&pc_pointer, av_alphamin_d);
+        cudaMemcpy(pc_pointer, &av_alphamin, sizeof(double), cudaMemcpyHostToDevice);
         cudaGetSymbolAddress((void **)&pc_pointer, alpha_epspormin_d);
         cudaMemcpy(pc_pointer, &alpha_epspormin, sizeof(double), cudaMemcpyHostToDevice);
         cudaGetSymbolAddress((void **)&pc_pointer, epsilon_vmin_d);
@@ -1135,6 +1369,11 @@ void transferMaterialsToGPU()
         cudaVerify(cudaMemcpy(matN_d, n, numberOfElements*sizeof(double), cudaMemcpyHostToDevice));
         cudaVerify(cudaMemcpy(matCohesion_d, cohesion, numberOfElements*sizeof(double), cudaMemcpyHostToDevice));
         cudaVerify(cudaMemcpy(matCohesionDamaged_d, cohesion_damaged, numberOfElements*sizeof(double), cudaMemcpyHostToDevice));
+        cudaVerify(cudaMemcpy(matTensilePressureLimit_d, tensile_pressure_limit, numberOfElements*sizeof(double), cudaMemcpyHostToDevice));
+#if MURDOCH_ENVELOPE
+        cudaVerify(cudaMemcpy(matMurdochDtan_d, murdoch_dtan, numberOfElements*sizeof(double), cudaMemcpyHostToDevice));
+        cudaVerify(cudaMemcpy(matMurdochSigmaH_d, murdoch_sigma_h, numberOfElements*sizeof(double), cudaMemcpyHostToDevice));
+#endif
         cudaVerify(cudaMemcpy(matFrictionAngle_d, friction_angle, numberOfElements*sizeof(double), cudaMemcpyHostToDevice));
         cudaVerify(cudaMemcpy(matFrictionAngleDamaged_d, friction_angle_damaged, numberOfElements*sizeof(double), cudaMemcpyHostToDevice));
         cudaVerify(cudaMemcpy(matAlphaPhi_d, alpha_phi, numberOfElements*sizeof(double), cudaMemcpyHostToDevice));
@@ -1308,6 +1547,11 @@ void transferMaterialsToGPU()
         cudaVerify(cudaMemcpyToSymbol(matN, &matN_d, sizeof(void*)));
         cudaVerify(cudaMemcpyToSymbol(matCohesion, &matCohesion_d, sizeof(void*)));
         cudaVerify(cudaMemcpyToSymbol(matCohesionDamaged, &matCohesionDamaged_d, sizeof(void*)));
+        cudaVerify(cudaMemcpyToSymbol(matTensilePressureLimit, &matTensilePressureLimit_d, sizeof(void*)));
+#if MURDOCH_ENVELOPE
+        cudaVerify(cudaMemcpyToSymbol(matMurdochDtan, &matMurdochDtan_d, sizeof(void*)));
+        cudaVerify(cudaMemcpyToSymbol(matMurdochSigmaH, &matMurdochSigmaH_d, sizeof(void*)));
+#endif
         cudaVerify(cudaMemcpyToSymbol(matFrictionAngle, &matFrictionAngle_d, sizeof(void*)));
         cudaVerify(cudaMemcpyToSymbol(matFrictionAngleDamaged, &matFrictionAngleDamaged_d, sizeof(void*)));
         cudaVerify(cudaMemcpyToSymbol(matAlphaPhi, &matAlphaPhi_d, sizeof(void*)));
@@ -1372,6 +1616,40 @@ void transferMaterialsToGPU()
             fprintf(stdout, "    %12d    %12g    %12g    %16g    %14g    %22g    %11g\n",
                     i, yield_stress[i], cohesion[i], cohesion_damaged[i], friction_angle[i], friction_angle_damaged[i], melt_energy[i]);
         }
+        fprintf(stdout, "    material no.    mu = tan(friction_angle)    mu_d = tan(friction_angle_damaged)\n");
+        for (i = 0; i < numberOfMaterials; i++) {
+            fprintf(stdout, "    %12d    %24g    %34g\n", i, tan(friction_angle[i]), tan(friction_angle_damaged[i]));
+        }
+# if MOHR_COULOMB_PLASTICITY || DRUCKER_PRAGER_PLASTICITY || COLLINS_PLASTICITY || COLLINS_PLASTICITY_SIMPLE
+        fprintf(stdout, "    note: pressure-dependent yield strengths (incl. yield_stress as upper limit) are compared to sqrt(J2),\n"
+                        "          i.e., same convention as iSALE (Collins et al. 2004); von Mises equivalent stress is sqrt(3 J2).\n");
+# elif VON_MISES_PLASTICITY
+        fprintf(stdout, "    note: VON_MISES_PLASTICITY alone: yield_stress is compared to the von Mises equivalent stress sqrt(3 J2)\n"
+                        "          (iSALE's von Mises 'yint0' is a sqrt(J2) limit: yield_stress = sqrt(3) * yint0).\n");
+# endif
+        for (i = 0; i < numberOfMaterials; i++) {
+            if (tensile_pressure_limit[i] > 0.0)
+                fprintf(stdout, "    material %d: tensile_pressure_limit = %g Pa (damaged material holds tension down to -max(cohesion_damaged, tensile_pressure_limit))\n",
+                        i, tensile_pressure_limit[i]);
+        }
+# if MURDOCH_ENVELOPE
+        fprintf(stdout, "\nNonlinear failure envelope (MURDOCH_ENVELOPE, Murdoch et al. 2026), "
+                "yield strength = largest Mohr circle:\n");
+        fprintf(stdout, "    material no.  c [Pa]        phi_inf [deg]  phi_0 [deg]  sigma_h [Pa]  p_zero [Pa]   "
+                "Y(1 Pa)       Y(sigma_h)    Y(100 sigma_h)\n");
+        for (i = 0; i < numberOfMaterials; i++) {
+            double sh = (murdoch_sigma_h[i] > 0.0) ? murdoch_sigma_h[i] : 1.0;
+            fprintf(stdout, "    %12d  %-12g  %-13g  %-11g  %-12g  %-12g  %-12g  %-12g  %-12g\n", i, cohesion[i],
+                    friction_angle[i]*180.0/M_PI, friction_angle_low_pressure[i]*180.0/M_PI, murdoch_sigma_h[i],
+                    murdoch_p_zero(cohesion[i], internal_friction[i], murdoch_dtan[i]),
+                    murdoch_yield_strength(1.0, cohesion[i], internal_friction[i], murdoch_dtan[i], murdoch_sigma_h[i]),
+                    murdoch_yield_strength(sh, cohesion[i], internal_friction[i], murdoch_dtan[i], murdoch_sigma_h[i]),
+                    murdoch_yield_strength(100.0*sh, cohesion[i], internal_friction[i], murdoch_dtan[i],
+                                           murdoch_sigma_h[i]));
+        }
+        fprintf(stdout, "    (Y without the Lundborg saturation by yield_stress; sigma_h = 0: linear Mohr-Coulomb, "
+                "Y(sigma_h) given for 1 Pa)\n");
+# endif
 #endif
 #if LOW_DENSITY_WEAKENING
         fprintf(stdout, "\nUsing following values for low-density weakening:\n");
@@ -1407,6 +1685,11 @@ void transferMaterialsToGPU()
                     fprintf(stdout, "%s\n", eos_type);
                     fprintf(stdout, "\t\t EoS params:\t till_rho_0 \t till_A \t till_B \t till_E_0 \t till_E_iv \t till_E_cv \t till_a \t till_b \t till_alpha \t till_beta \t cs_limit \t rho_limit \n");
                     fprintf(stdout, "\t\t\t\t %e \t %e \t %e \t %e \t %e \t %e \t %e \t %e \t %e \t %e \t %e \t %e\n", till_rho_0[i], till_A[i], till_B[i], till_E_0[i], till_E_iv[i], till_E_cv[i], till_a[i], till_b[i], till_alpha[i], till_beta[i], csLimit[i], rho_limit[i]);
+                    if (polytropic_gamma[i] > 1.0)
+                        fprintf(stdout, "\t\t ideal gas law with polytropic_gamma = %e for e > 100 till_E_cv and "
+                                "rho < till_rho_0\n", polytropic_gamma[i]);
+                    else
+                        fprintf(stdout, "\t\t no ideal gas switch (polytropic_gamma not set)\n");
                     break;
 #if PALPHA_POROSITY
                 case (EOS_TYPE_JUTZI):
@@ -1716,6 +1999,12 @@ void transferMaterialsToGPU()
         free(yield_stress);
         free(cohesion);
         free(cohesion_damaged);
+        free(tensile_pressure_limit);
+#if MURDOCH_ENVELOPE
+        free(friction_angle_low_pressure);
+        free(murdoch_sigma_h);
+        free(murdoch_dtan);
+#endif
         free(cohesion_coefficient);
         free(melt_energy);
         free(friction_angle);
@@ -1729,6 +2018,12 @@ void transferMaterialsToGPU()
         free(fast_rho_0);
         free(fast_poisson_ratio);
         free(fast_rho_limit);
+#endif
+
+#if VIRTUAL_WALLS
+        free(wall_type);
+        free(wall_normal);
+        free(wall_gravity);
 #endif
 
 
@@ -1848,11 +2143,22 @@ void cleanupMaterials()
     cudaVerify(cudaFree(matFastSwitched_d));
 #endif
 
+#if VIRTUAL_WALLS
+    cudaVerify(cudaFree(matWallType_d));
+    cudaVerify(cudaFree(matWallNormal_d));
+    cudaVerify(cudaFree(matWallGravity_d));
+#endif
+
 
     cudaVerify(cudaFree(matShearmodulus_d));
     cudaVerify(cudaFree(matN_d));
     cudaVerify(cudaFree(matCohesion_d));
     cudaVerify(cudaFree(matCohesionDamaged_d));
+    cudaVerify(cudaFree(matTensilePressureLimit_d));
+#if MURDOCH_ENVELOPE
+    cudaVerify(cudaFree(matMurdochDtan_d));
+    cudaVerify(cudaFree(matMurdochSigmaH_d));
+#endif
     cudaVerify(cudaFree(matCohesionCoefficient_d));
     cudaVerify(cudaFree(matMeltEnergy_d));
     cudaVerify(cudaFree(matFrictionAngle_d));

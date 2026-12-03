@@ -108,6 +108,11 @@ extern double *matRhoLimit_d;
 extern double *matN_d;
 extern double *matCohesion_d;
 extern double *matCohesionDamaged_d;
+extern double *matTensilePressureLimit_d;
+#if MURDOCH_ENVELOPE
+extern double *matMurdochDtan_d;
+extern double *matMurdochSigmaH_d;
+#endif
 extern double *matFrictionAngle_d;
 extern double *matFrictionAngleDamaged_d;
 extern double *matAlphaPhi_d;
@@ -125,6 +130,13 @@ extern double *matFastRho0_d;
 extern double *matFastPoissonRatio_d;
 extern double *matFastRhoLimit_d;
 extern int    *matFastSwitched_d;
+#endif
+
+#if VIRTUAL_WALLS
+// fixed walls (VIRTUAL_WALLS): type 0 no wall, 1 no-slip, 2 free-slip; unit normal and gravity, DIM per material
+extern int    *matWallType_d;
+extern double *matWallNormal_d;
+extern double *matWallGravity_d;
 #endif
 
 
@@ -209,6 +221,12 @@ extern __constant__ double *matFastRhoLimit;
 extern __constant__ int    *matFastSwitched;
 #endif
 
+#if VIRTUAL_WALLS
+extern __constant__ int    *matWallType;
+extern __constant__ double *matWallNormal;
+extern __constant__ double *matWallGravity;
+#endif
+
 
 extern __constant__ double *matporjutzi_p_elastic;
 extern __constant__ double *matporjutzi_p_transition;
@@ -263,6 +281,11 @@ extern __constant__ double *matRhoLimit;
 extern __constant__ double *matN;
 extern __constant__ double *matCohesion;
 extern __constant__ double *matCohesionDamaged;
+extern __constant__ double *matTensilePressureLimit;
+#if MURDOCH_ENVELOPE
+extern __constant__ double *matMurdochDtan;
+extern __constant__ double *matMurdochSigmaH;
+#endif
 extern __constant__ double *matFrictionAngle;
 extern __constant__ double *matFrictionAngleDamaged;
 extern __constant__ double *matAlphaPhi;

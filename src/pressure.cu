@@ -27,10 +27,363 @@
 #include "config_parameter.h"
 #include "miluph.h"
 #include "aneos.h"
+#include <float.h>
+#if MURDOCH_ENVELOPE
+#include "murdoch_envelope.h"
+#endif
+
+/*
+ * Tillotson EOS (notation as in Melosh 1989, "Impact Cratering") for density rho and specific internal energy e
+ * of material matId. Returns the pressure and its partial derivatives dp/drho (at constant e) and dp/de (at constant
+ * rho), so that the adiabatic sound speed c_s^2 = dp/drho + p/rho^2 * dp/de can be computed consistently with the
+ * pressure; soundspeed.cu uses this function for EOS_TYPE_TILLOTSON and EOS_TYPE_JUTZI.
+ *
+ * Regimes, with eta = rho/rho_0 and z = rho_0/rho - 1:
+ *   eta < rho_limit and e <= E_iv:  cold, fragmented material, p = 0
+ *   eta >= 1 or e <= E_iv:          compressed form p_c = (a + b/(x + 1)) rho e + A mu + B mu^2, x = e/(E_0 eta^2)
+ *   e >= E_cv:                      expanded form p_e = a rho e + (b rho e/(x + 1) + A mu exp(-beta z)) exp(-alpha z^2)
+ *   E_iv < e < E_cv:                p = ((E_cv - e) p_c + (e - E_iv) p_e) / (E_cv - E_iv),
+ *                                   with p_c = 0 for eta < rho_limit, so that p is continuous in e
+ * For EOS_TYPE_TILLOTSON only, e is clamped to e >= 0, and if polytropic_gamma > 1 is set in material.cfg the
+ * material is treated as ideal gas with that gamma for e > 100 E_cv and eta < 1 (see tillotson_ideal_gas()).
+ */
+__device__ void tillotson_eos(double rho, double e, int matId, double *pressure, double *dpdrho, double *dpde)
+{
+    double rho_0 = matTillRho0[matId];
+    double a = matTilla[matId];
+    double b = matTillb[matId];
+    double A = matTillA[matId];
+    double B = matTillB[matId];
+    double E_0 = matTillE0[matId];
+    double E_iv = matTillEiv[matId];
+    double E_cv = matTillEcv[matId];
+    double alpha = matTillAlpha[matId];
+    double beta = matTillBeta[matId];
+    double eta = rho / rho_0;
+    double mu = eta - 1.0;
+    double x, z, w, exp_a, exp_b;
+    double p_c, dp_c_drho, dp_c_de;
+    double p_e, dp_e_drho, dp_e_de;
+
+    if (EOS_TYPE_TILLOTSON == matEOS[matId]) {
+        /* clamp e positive, will be removed when tensile strength is implemented */
+        if (e < 0.0)
+            e = 0.0;
+        /* completely vaporized state: ideal gas, only if polytropic_gamma > 1 is set in material.cfg */
+        if (tillotson_ideal_gas(rho, e, matId)) {
+            double gamma = matPolytropicGamma[matId];
+#if DEBUG_PRESSURE
+            printf("complete vaporized state with e = %e and eta = %e, using ideal gas with gamma = %e\n",
+                    e, eta, gamma);
+#endif
+            *pressure = (gamma - 1.0) * rho * e;
+            *dpdrho = (gamma - 1.0) * e;
+            *dpde = (gamma - 1.0) * rho;
+            return;
+        }
+    }
+
+    *pressure = 0.0;
+    *dpdrho = 0.0;
+    *dpde = 0.0;
+
+    /* cold, fragmented material below rho_limit carries no pressure */
+    if (eta < matRhoLimit[matId] && e <= E_iv)
+        return;
+
+    /* compressed form */
+    x = e / (E_0 * eta * eta);
+    p_c = (a + b / (x + 1.0)) * rho * e + A * mu + B * mu * mu;
+    dp_c_drho = a * e + b * e * (1.0 + 3.0 * x) / ((x + 1.0) * (x + 1.0)) + (A + 2.0 * B * mu) / rho_0;
+    dp_c_de = a * rho + b * rho / ((x + 1.0) * (x + 1.0));
+    if (e <= E_iv || eta >= 1.0) {
+        *pressure = p_c;
+        *dpdrho = dp_c_drho;
+        *dpde = dp_c_de;
+        return;
+    }
+
+    /* expanded form, eta < 1 and e > E_iv from here on */
+    z = rho_0 / rho - 1.0;
+    exp_a = exp(-alpha * z * z);
+    exp_b = exp(-beta * z);
+    p_e = a * rho * e + (b * rho * e / (x + 1.0) + A * mu * exp_b) * exp_a;
+    dp_e_drho = a * e + exp_a * (2.0 * alpha * z * rho_0 / (rho * rho) * (b * rho * e / (x + 1.0) + A * mu * exp_b)
+            + b * e * (1.0 + 3.0 * x) / ((x + 1.0) * (x + 1.0))
+            + A * exp_b * (1.0 / rho_0 + beta * mu * rho_0 / (rho * rho)));
+    dp_e_de = a * rho + b * rho / ((x + 1.0) * (x + 1.0)) * exp_a;
+    if (e >= E_cv) {
+        *pressure = p_e;
+        *dpdrho = dp_e_drho;
+        *dpde = dp_e_de;
+        return;
+    }
+
+    /* intermediate states, interpolation in e between compressed and expanded form */
+    if (e > E_iv) {
+        if (eta < matRhoLimit[matId]) {
+            p_c = 0.0;
+            dp_c_drho = 0.0;
+            dp_c_de = 0.0;
+        }
+        w = (e - E_iv) / (E_cv - E_iv);
+        *pressure = (1.0 - w) * p_c + w * p_e;
+        *dpdrho = (1.0 - w) * dp_c_drho + w * dp_e_drho;
+        *dpde = (p_e - p_c) / (E_cv - E_iv) + (1.0 - w) * dp_c_de + w * dp_e_de;
+        return;
+    }
+
+    /* only reached for e = NaN */
+    printf("\n\nDeep trouble in tillotson_eos.\nmaterial %d: e = %e, eta = %e, E_iv = %e, E_cv = %e\n\n",
+            matId, e, eta, E_iv, E_cv);
+}
+
+/*
+ * EOS_TYPE_TILLOTSON only: completely vaporized material (e > 100 E_cv, eta < 1) is treated as ideal gas with
+ * polytropic_gamma from material.cfg, if polytropic_gamma > 1 is set there. Without it, the Tillotson EOS is used
+ * throughout; its expanded form approaches an ideal gas with gamma = till_a + 1 for e -> infinity anyway.
+ */
+__device__ int tillotson_ideal_gas(double rho, double e, int matId)
+{
+    return EOS_TYPE_TILLOTSON == matEOS[matId] && matPolytropicGamma[matId] > 1.0
+        && e > 1e2 * matTillEcv[matId] && rho / matTillRho0[matId] < 1.0;
+}
+
+#if PALPHA_POROSITY
+/*
+ * Crush curve alpha_cc(P) of the p-alpha model, i.e. the distention of material matId after quasi-static
+ * compaction up to the bulk pressure P. These are the antiderivatives of the dalphadp expressions for the
+ * crushcurve_styles in calculatePressure(), with alpha_cc(p_elastic) = alpha_0 for styles 0 and 1 -- keep both
+ * in sync. Below the validity range of the experimental curves (styles 2 and 4) DBL_MAX is returned (no compaction).
+ * An unknown style returns 1.0, so that the elastic-reloading check in calculatePressure() never applies.
+ */
+__device__ double crushcurve_alpha(double pressure, int matId)
+{
+    double p_e = matporjutzi_p_elastic[matId];
+    double p_s = matporjutzi_p_compacted[matId];
+    double alpha_0 = matporjutzi_alpha_0[matId];
+
+    if (matcrushcurve_style[matId] == 0) {
+        /* quadratic crush curve */
+        if (pressure <= p_e)
+            return alpha_0;
+        if (pressure >= p_s)
+            return 1.0;
+        return 1.0 + (alpha_0 - 1.0) * (p_s - pressure) * (p_s - pressure) / ((p_s - p_e) * (p_s - p_e));
+    } else if (matcrushcurve_style[matId] == 1) {
+        /* real/steep crush curve, rescaled by (alpha_0 - 1)/(alpha_e - 1) such that alpha_cc(p_e) = alpha_0 */
+        double p_t = matporjutzi_p_transition[matId];
+        double alpha_e = matporjutzi_alpha_e[matId];
+        double alpha_t = matporjutzi_alpha_t[matId];
+        double n1 = matporjutzi_n1[matId];
+        double n2 = matporjutzi_n2[matId];
+        double scale = (alpha_0 - 1.0) / (alpha_e - 1.0);
+        double alpha;
+
+        if (pressure <= p_e)
+            return alpha_0;
+        if (pressure >= p_s)
+            return 1.0;
+        alpha = 1.0 + scale * (alpha_t - 1.0) * pow((p_s - pressure) / (p_s - p_e), n2);
+        if (pressure < p_t)
+            alpha += scale * (alpha_e - alpha_t) * pow((p_t - pressure) / (p_t - p_e), n1);
+        return alpha;
+    } else if (matcrushcurve_style[matId] == 2) {
+        /* Blum et al. 2023, same constants as in calculatePressure() */
+        const double P0 = 0.044*1e6;
+        const double phi_max = 0.875;
+        const double x = 8.915;
+        const double a = 0;
+        const double b = 7e-4*1e-6;
+
+        if (pressure <= 1e0)
+            return DBL_MAX;
+        return pow(P0/pressure + a, 1/x + b/x*pressure) + 1/phi_max;
+    } else if (matcrushcurve_style[matId] == 4) {
+        /* Malamud 2023, blue curve in fig. 2c, VFF = a*P^b with P in MPa and alpha = 1/VFF */
+        const double a = 0.41;
+        const double b = 0.09;
+
+        if (pressure <= 0.0)
+            return DBL_MAX;
+        return 1.0 / (a * pow(pressure * 1e-6, b));
+    }
+    return 1.0;
+}
+
+/*
+ * Matrix EOS of the p-alpha model (EOS_TYPE_JUTZI: Tillotson, EOS_TYPE_JUTZI_MURNAGHAN: Murnaghan,
+ * EOS_TYPE_JUTZI_ANEOS: ANEOS table) for material matId: pressure P_s of the matrix material and its partial
+ * derivatives dP_s/drho_s and dP_s/de, evaluated at the matrix density rho_s = alpha * rho for the bulk density rho
+ * and the distention alpha. Used by calculatePressure() and by the return mapping in porosity.cu, so that both
+ * see exactly the same P_s. For EOS_TYPE_JUTZI_ANEOS and ANEOS_VAPOR_NO_STRENGTH, the ANEOS phase is stored in
+ * *phase_flag unless phase_flag is NULL. Returns 1 for EOS_TYPE_JUTZI_ANEOS with rho <= 0 (P_s and its derivatives
+ * are set to 0, calculatePressure() then leaves the particle alone), otherwise 0. i is the particle index, only
+ * used for diagnostic output.
+ */
+__device__ int palpha_matrix_eos(double rho, double alpha, double e, int matId, double *pressure_solid,
+        double *dpdrho_s, double *dpde, int *phase_flag, int i)
+{
+    int i_rho, i_e;
+
+    if (matEOS[matId] == EOS_TYPE_JUTZI) {
+        tillotson_eos(rho * alpha, e, matId, pressure_solid, dpdrho_s, dpde);
+    } else if (matEOS[matId] == EOS_TYPE_JUTZI_MURNAGHAN) {
+        double rho_0 = matRho0[matId];
+        double n = matN[matId];
+        double K_0 = matBulkmodulus[matId];
+        double eta = rho * alpha / rho_0;
+
+        if (eta < matRhoLimit[matId]) {
+            *pressure_solid = 0.0;
+            *dpdrho_s = 0.0;
+        } else {
+            *pressure_solid = K_0 / n * (pow(eta, n) - 1.0);
+            *dpdrho_s = K_0 / rho_0 * (pow(eta, n - 1.0));
+        }
+        *dpde = 0.0;
+    } else if (matEOS[matId] == EOS_TYPE_JUTZI_ANEOS) {
+        if (rho <= 0.0) {
+            *pressure_solid = 0.0;
+            *dpdrho_s = 0.0;
+            *dpde = 0.0;
+#if ANEOS_VAPOR_NO_STRENGTH
+            if (phase_flag != NULL)
+                *phase_flag = ANEOS_PHASE_ONE_PHASE;
+#endif
+            return 1;
+        }
+        /* find array-indices just below the actual values of rho and e */
+        i_rho = array_index(alpha * rho, aneos_rho_c+aneos_rho_id_c[matId], aneos_n_rho_c[matId]);
+        // check for underflow
+        if (i_rho < 0) {
+            i_rho = (alpha * rho < aneos_rho_c[aneos_rho_id_c[matId]]) ? 0 : aneos_n_rho_c[matId] - 2;
+        }
+        i_e = array_index(e, aneos_e_c+aneos_e_id_c[matId], aneos_n_e_c[matId]);
+        if (i_e < 0 && e >= aneos_e_c[aneos_e_id_c[matId] + aneos_n_e_c[matId] - 1]) {
+            /* e above table maximum: ideal gas fallback */
+            *pressure_solid = (aneos_gamma_c[matId] - 1.0) * rho * alpha * e;
+            *dpdrho_s = (aneos_gamma_c[matId] - 1.0) * e;
+            *dpde = (aneos_gamma_c[matId] - 1.0) * rho * alpha;
+#if DEBUG_PRESSURE
+            printf("ideal gas fallback for particle %d with rho=%g and e=%g\n", i, rho, e);
+#endif
+#if ANEOS_VAPOR_NO_STRENGTH
+            if (phase_flag != NULL)
+                *phase_flag = ANEOS_PHASE_TWO_PHASE_LV;
+#endif
+        } else if (i_e < 0) {
+            /* e below table minimum: clamp to cold curve */
+            i_e = 0;
+            bilinear_interpolation_from_linearized_plus_derivatives(alpha * rho, aneos_e_c[aneos_e_id_c[matId]], aneos_p_c+aneos_matrix_id_c[matId], aneos_rho_c+aneos_rho_id_c[matId], aneos_e_c+aneos_e_id_c[matId], i_rho, i_e, aneos_n_rho_c[matId], aneos_n_e_c[matId], pressure_solid, dpdrho_s, dpde, i);
+#if ANEOS_VAPOR_NO_STRENGTH
+            if (phase_flag != NULL)
+                *phase_flag = aneos_phase_flag_c[aneos_matrix_id_c[matId] + i_rho * aneos_n_e_c[matId]];
+#endif
+        } else {
+            /* interpolate (bi)linearly to obtain the pressure and dp/drho and dp/de */
+            bilinear_interpolation_from_linearized_plus_derivatives(alpha * rho, e, aneos_p_c+aneos_matrix_id_c[matId], aneos_rho_c+aneos_rho_id_c[matId], aneos_e_c+aneos_e_id_c[matId], i_rho, i_e, aneos_n_rho_c[matId], aneos_n_e_c[matId], pressure_solid, dpdrho_s, dpde, i);
+#if ANEOS_VAPOR_NO_STRENGTH
+            if (phase_flag != NULL)
+                *phase_flag = aneos_phase_flag_c[aneos_matrix_id_c[matId] + i_rho * aneos_n_e_c[matId] + i_e];
+#endif
+        }
+    }
+    return 0;
+}
+
+/*
+ * Slope dalpha/dP of the crush curve of material matId at the bulk pressure P for all crushcurve_styles, i.e. the
+ * derivative of crushcurve_alpha() above the elastic pressure (keep both in sync), and dalphadp_elastic = 0 in the
+ * elastic regime. Used by calculatePressure() and by the return mapping in porosity.cu. i is the particle index,
+ * only used for diagnostic output.
+ */
+__device__ double crushcurve_dalphadp(double pressure, int matId, int i)
+{
+    double p_e = matporjutzi_p_elastic[matId];      /* pressure at which the material becomes plastic */
+    double p_t = matporjutzi_p_transition[matId];   /* pressure indicating a transition */
+    double p_s = matporjutzi_p_compacted[matId];    /* pressure at which all pores are compacted (alpha = 1) */
+    double alpha_0 = matporjutzi_alpha_0[matId];    /* distention at which the material becomes plastic */
+    double alpha_t = matporjutzi_alpha_t[matId];    /* distention indicating a transition */
+    double n1 = matporjutzi_n1[matId];              /* individual slope */
+    double n2 = matporjutzi_n2[matId];              /* individual slope */
+    double alpha_e = matporjutzi_alpha_e[matId];    /* simplified otherwise alpha_e = alpha(p_e) */
+    /* crushcurve_style from material.cfg -> 0 is the quadratic crush curve, 1 is the real/steep crush curve by jutzi */
+    int crushcurve_style = matcrushcurve_style[matId];
+    double dalphadp = 0.0;
+    double dalphadp_elastic = 0.0;
+    // double c_0 = 5350.0; /* If dalpha_dp_elastic is NOT Zero then you need values for c_0 and c_e */
+    // double c_e = 4110.0;
+    // double h = 1 + (p.alpha_jutzi[i] - 1.0) * (c_e - c_0) / (c_0 * (alpha_e - 1.0));	  	/* needs to have c_e and c_0 set */
+    // dalphadp_elastic = p.alpha_jutzi[i] * p.alpha_jutzi[i] / (c_0 * c_0 * rho_0) * (1.0 - (1.0 / (h * h)));
+    if (crushcurve_style == 0) {   // quadratic crush curve
+        if (pressure <= p_e) {
+            dalphadp = dalphadp_elastic;
+        } else if (pressure > p_e && pressure < p_s) {
+            dalphadp = - 2.0 * (alpha_0 - 1.0) * (p_s - pressure) / (pow((p_s - p_e), 2));
+        } else if (pressure >= p_s) {
+            dalphadp = 0.0;
+        }
+    } else if (crushcurve_style == 1) {   // real/steep crush curve
+        if (pressure <= p_e) {
+            dalphadp = dalphadp_elastic;
+        } else if (pressure > p_e && pressure < p_t) {
+            dalphadp = - ((alpha_0 - 1.0) / (alpha_e - 1.0)) * (alpha_e - alpha_t) * n1 * (pow(p_t - pressure, n1 - 1.0) / pow(p_t - p_e, n1))
+                - ((alpha_0 - 1.0) / (alpha_e - 1.0)) * (alpha_t - 1.0) * n2 * (pow(p_s - pressure, n2 - 1.0) / pow(p_s - p_e, n2));
+        } else if (pressure >= p_t && pressure < p_s) {
+            dalphadp = - ((alpha_0 - 1.0) / (alpha_e - 1.0)) * (alpha_t - 1.0) * n2 * (pow(p_s - pressure, n2 - 1.0) / pow(p_s - p_e, n2));
+        } else if (pressure >= p_s) {
+            dalphadp = 0.0;
+        }
+    } else if (crushcurve_style == 2) {  // Blum et al. 2023 experimental crush curve
+        // values will go to material.cfg eventually
+        // constants from Max rescaled from MPa to Pa
+        const double P0 = 0.044*1e6;
+        const double phi_max = 0.875;
+        const double x = 8.915;
+        const double a = 0;
+        const double b = 7e-4*1e-6;
+        // see doc/papers_and_models/porosity_models/crush_curve_Blum2023
+        // alpha = (P0/P+a)**(1/x+b/x*P) + 1/phi_max
+        // dalphadp = (P0/P + a)**(1/x+b/x*P) * (b/x*np.log(P0/P+a) - P0*(1/x+b/x*P)/(P**2*(P0/P)+a))
+        dalphadp = 0.0;
+        //if (pressure > 0.0) {
+        if (pressure > 1e0) {
+            dalphadp = pow((P0/pressure + a), (1/x+b/x*pressure)) * (b/x*log(P0/pressure+a) -
+                        P0*(1/x+b/x*pressure)/(P0*pressure+a*pressure*pressure));
+        }
+        if (isnan(dalphadp)) {
+            printf("ISNAN in pressure.cu: particle no. %d is killing the day.... with: p.dalphadp: %lf pressure: %.17lf\n", i, dalphadp, pressure);
+        }
+        if (isinf(dalphadp)) {
+            printf("ISINF in pressure.cu: particle no. %d is killing the day.... with: p.dalphadp: %lf pressure: %.17lf\n", i, dalphadp, pressure);
+        }
+        // printf("p.dalphadp %lf pressure %lf", dalphadp, pressure);
+    } else if (crushcurve_style == 4) {  // Malamud 2023 experimental crush curve, blue curve in figure 2-c
+        // if (pressure > 6e0) { // valid for pressures > 6 Pa ...
+        //if (pressure > 1e4) { // elastic pressure is given by the initial alpha0, see blue_curve_fig2c.py
+        const double a = 0.41;
+        const double b = 0.09;
+        const double pelastic_uri = 1e6 * pow(1/(a*alpha_0), 1./b);
+        //printf("pelastic uri: %le\n\n", pelastic_uri);
+        if (pressure > pelastic_uri) { // elastic pressure is given by the initial alpha0, see blue_curve_fig2c.py
+        // from VFF = a*p**b with a=0.41 and b=0.09 and p in MPa
+            dalphadp = -0.7611296717250695*pow(pressure, -1.09);
+        }
+        if (isnan(dalphadp)) {
+            printf("ISNAN in pressure.cu: particle no. %d is killing the day.... with: p.dalphadp: %lf pressure: %.17lf\n", i, dalphadp, pressure);
+        }
+        if (isinf(dalphadp)) {
+            printf("ISINF in pressure.cu: particle no. %d is killing the day.... with: p.dalphadp: %lf pressure: %.17lf\n", i, dalphadp, pressure);
+        }
+    }
+    return dalphadp;
+}
+#endif
 
 __global__ void calculatePressure() {
     register int i, inc, matId;
-    register double eta, e, rho, rho0, mu, p1, p2;
+    register double eta, rho0;
     int i_rho, i_e;
     double pressure;
 
@@ -38,7 +391,7 @@ __global__ void calculatePressure() {
     for (i = threadIdx.x + blockIdx.x * blockDim.x; i < numParticles; i += inc) {
         pressure = 0.0;
         matId = p_rhs.materialId[i];
-        if (EOS_TYPE_IGNORE == matEOS[matId] || matId == EOS_TYPE_IGNORE) {
+        if (matId == EOS_TYPE_IGNORE || EOS_TYPE_IGNORE == matEOS[matId]) {
             continue;
         }
         if (EOS_TYPE_POLYTROPIC_GAS == matEOS[matId]) {
@@ -59,44 +412,9 @@ __global__ void calculatePressure() {
                 p.p[i] = (matBulkmodulus[matId]/matN[matId])*(pow(eta, matN[matId]) - 1.0);
             }
         } else if (EOS_TYPE_TILLOTSON == matEOS[matId]) {
-            rho = p.rho[i];
-            e = p.e[i];
-            // clamp e positive, will be removed when tensile strength is implemented
-            if (e < 0) e = 0;
-            eta = rho / matTillRho0[matId];
-            mu = eta - 1.0;
-            if (eta < matRhoLimit[matId] && e < matTillEcv[matId]) {
-                p.p[i] = 0.0;
-            } else {
-                if (e <= matTillEiv[matId] || eta >= 1.0) {
-                    p.p[i] = (matTilla[matId] + matTillb[matId]/(e/(eta*eta*matTillE0[matId])+1.0))
-                        * rho * e + matTillA[matId]*mu + matTillB[matId]*mu*mu;
-                } else if (e >= matTillEcv[matId] && eta >= 0.0) {
-                    p.p[i] = matTilla[matId]*rho*e + (matTillb[matId]*rho*e/(e/(eta*eta*matTillE0[matId])+1.0)
-                        + matTillA[matId] * mu * exp(-matTillBeta[matId]*(matTillRho0[matId]/rho - 1.0)))
-                        * exp(-matTillAlpha[matId] * (pow(matTillRho0[matId]/rho-1.0, 2)));
-                } else if (e > matTillEiv[matId] && e < matTillEcv[matId]) {
-                    // for intermediate states:
-                    // weighted average of pressures calculated by expanded
-                    // and compressed versions of Tillotson (both evaluated at e)
-                    p1 = (matTilla[matId]+matTillb[matId]/(e/(eta*eta*matTillE0[matId])+1.0)) * rho*e
-                        + matTillA[matId]*mu + matTillB[matId]*mu*mu;
-                    p2 = matTilla[matId]*rho*e + (matTillb[matId]*rho*e/(e/(eta*eta*matTillE0[matId])+1.0)
-                        + matTillA[matId] * mu * exp(-matTillBeta[matId]*(matTillRho0[matId]/rho -1.0)))
-                        * exp(-matTillAlpha[matId] * (pow(matTillRho0[matId]/rho-1.0, 2)));
-                    p.p[i] = ( p1*(matTillEcv[matId]-e) + p2*(e-matTillEiv[matId]) ) / (matTillEcv[matId]-matTillEiv[matId]);
-                } else {
-                    printf("\n\nDeep trouble in pressure.\nenergy[%d] = %e\nE_iv = %e, E_cv = %e\n\n", i, e, matTillEiv[matId], matTillEcv[matId]);
-                    p.p[i] = 0.0;
-                }
-            }
-            // now check if the particle is in a complete vaporized state and if so set the pressure to the ideal gas pressure
-            if (e > 1e2*matTillEcv[matId] && eta < 1.0) {
-#if DEBUG_PRESSURE
-                printf("Particle %d is in a complete vaporized state with e = %e and eta = %e. Setting pressure to ideal gas pressure.using gamma = %e\n", i, e, eta, matPolytropicGamma[matId]);
-#endif
-                p.p[i] = (matPolytropicGamma[matId] - 1) * rho * e;
-            }
+            double dpdrho, dpde;
+
+            tillotson_eos(p.rho[i], p.e[i], matId, &p.p[i], &dpdrho, &dpde);
         } else if (EOS_TYPE_ANEOS == matEOS[matId]) {
             if (p.rho[i] <= 0.0) {
                 p.p[i] = 0.0;
@@ -205,241 +523,32 @@ __global__ void calculatePressure() {
 #if PALPHA_POROSITY
         } else if (matEOS[matId] == EOS_TYPE_JUTZI || matEOS[matId] == EOS_TYPE_JUTZI_MURNAGHAN || matEOS[matId] == EOS_TYPE_JUTZI_ANEOS) {
             double pressure_solid = 0.0;
-            double p_e = matporjutzi_p_elastic[matId];  	/* pressure at which the material switches from elastic to plastic */
-            double p_t = matporjutzi_p_transition[matId]; /* pressure indicating a transition */
-            double p_s = matporjutzi_p_compacted[matId];  /* pressure at which all pores are compacted (alpha = 1) */
-            double alpha_0 = matporjutzi_alpha_0[matId];  /* distention at which the material switches from elastic to plastic */
-            double alpha_t = matporjutzi_alpha_t[matId];  /* distention indicating a transition */
-            double n1 = matporjutzi_n1[matId];			/* individual slope */
-            double n2 = matporjutzi_n2[matId];			/* individual slope */
-            double alpha_e = matporjutzi_alpha_e[matId];	/* simplified otherwise alpha_e = alpha(p_e) */
-//            p.alpha_jutzi_old[i] = p.alpha_jutzi[i];	/* saving the unchanged alpha value */
-            int flag_alpha_quad;	/* if this flag is set -> alpha gets calculated by a quadradic equation and not via the crush curve */
-            double dp; 			/* pressure change for the calculation of dalphadp */
-            double rho_0 = matTillRho0[matId];      /* parameters for Tillotson EOS -> calc pressure solid */
-            double eta = p.rho[i] * p.alpha_jutzi[i] / rho_0;
-            int crushcurve_style = matcrushcurve_style[matId]; /* crushcurve_style from material.cfg -> 0 is the quadratic crush curve, 1 is the real/steep crush curve by jutzi */
-            if (matEOS[matId] == EOS_TYPE_JUTZI) {
-                double alpha_till = matTillAlpha[matId];
-                double beta_till = matTillBeta[matId];
-                double a = matTilla[matId];
-                double b = matTillb[matId];
-                double A = matTillA[matId];
-                double B = matTillB[matId];
-                double E_0 = matTillE0[matId];
-                double E_iv = matTillEiv[matId];
-                double E_cv = matTillEcv[matId];
-                p.delpdele[i] = 0.0;
-                p.delpdelrho[i] = 0.0;
-                /* calculate the pressure of the solid material and also
-                 * calculate the derivative del p / del e and the derivative del p / del rho */
-                if (eta < matRhoLimit[matId] && p.e[i] < E_cv) {
-                    pressure_solid = 0.0;
-                } else {
-                    mu = eta - 1.0;
-                    if (p.e[i] < E_iv || eta  >= 1.0) {
-                        pressure_solid = (a + b / (p.e[i] / (eta * eta * E_0) + 1.0))
-                                       * p.rho[i] * p.alpha_jutzi[i] * p.e[i] + A * mu + B * mu * mu;
-                        p.delpdele[i] = a * p.rho[i] * p.alpha_jutzi[i] + p.rho[i] * p.alpha_jutzi[i]
-                                      * b / (pow(p.e[i] / (E_0 * eta * eta) + 1.0, 2));
-                        p.delpdelrho[i] = a * p.e[i] + p.e[i] * b * (1.0 + 3.0 * p.e[i] / (E_0 * eta * eta))
-                                        / (pow(p.e[i] / (E_0 * eta * eta) + 1.0, 2))
-                                        + A / rho_0 + 2.0 * B / rho_0 * (eta - 1.0);
-                    } else if (p.e[i] > E_cv && eta < 1.0) {
-                        pressure_solid = a * p.rho[i] * p.alpha_jutzi[i] * p.e[i]
-                                       + (b * p.rho[i] * p.alpha_jutzi[i] * p.e[i] / (p.e[i] / (eta * eta * E_0) + 1.0)
-                                       + A * mu * exp(-beta_till * (rho_0 / (p.rho[i] * p.alpha_jutzi[i]) - 1.0)))
-                                       * exp(-alpha_till * (pow(rho_0 / (p.rho[i] * p.alpha_jutzi[i]) - 1.0, 2)));
-                        p.delpdele[i] = a * p.rho[i] * p.alpha_jutzi[i] + p.rho[i] * p.alpha_jutzi[i] * b / (pow(p.e[i]/(E_0 * eta * eta) + 1.0, 2))
-                                      * exp(-alpha_till * (pow(rho_0 / (p.rho[i] * p.alpha_jutzi[i]) - 1.0, 2)));
-                        p.delpdelrho[i] = a * p.e[i] + exp(-alpha_till * (pow(rho_0 / (p.rho[i] * p.alpha_jutzi[i]) - 1.0, 2)))
-                                        * (2.0 * alpha_till * rho_0 / (p.rho[i] * p.rho[i] * p.alpha_jutzi[i]
-                                        * p.alpha_jutzi[i]) * (rho_0 / (p.rho[i] * p.alpha_jutzi[i]) - 1.0)
-                                        * (b * p.rho[i] * p.alpha_jutzi[i] * p.e[i] / (p.e[i] / (E_0 * eta * eta) + 1.0)
-                                        + A * mu * exp(-beta_till * (rho_0 / (p.rho[i] * p.alpha_jutzi[i]) - 1.0)))
-                                        + b * p.e[i] * (1.0 + 3.0 * p.e[i] / (E_0 * eta * eta)) / (pow(p.e[i] / (E_0 * eta * eta) + 1.0, 2))
-                                        + A * exp(-beta_till * (rho_0 / (p.rho[i] * p.alpha_jutzi[i]) - 1.0))
-                                        * (1.0 / rho_0 + beta_till / (p.rho[i] * p.alpha_jutzi[i])
-                                        - beta_till * rho_0 / (p.rho[i] * p.rho[i] * p.alpha_jutzi[i] * p.alpha_jutzi[i])));
-                    } else if (p.e[i] > E_iv && eta < 1.0) {
-                        /* for intermediate states:
-                         * weighted average of pressures calculated by expanded
-                         * and compressed versions of Tillotson (both evaluated at e)
-                         */
-                        p1 = (a + b / (p.e[i] / (eta * eta * E_0) + 1.0))
-                           * p.rho[i] * p.alpha_jutzi[i] * p.e[i] + A * mu + B * mu * mu;
-                        p2 = a * p.rho[i] * p.alpha_jutzi[i] * p.e[i]
-                           + (b * p.rho[i] * p.alpha_jutzi[i] * p.e[i] / (p.e[i] / (eta * eta * E_0) + 1.0)
-                           + A * mu * exp(-beta_till * (rho_0 / (p.rho[i] * p.alpha_jutzi[i]) - 1.0)))
-                           * exp(-alpha_till * (pow(rho_0 / (p.rho[i] * p.alpha_jutzi[i]) - 1.0, 2)));
-                        pressure_solid = ((p.e[i] - E_iv) * p2 + (E_cv - p.e[i]) * p1) / (E_cv - E_iv);
-                        p.delpdele[i] = ((p2 - p1) + (p.e[i] - E_iv) * a * p.rho[i] * p.alpha_jutzi[i]
-                                      + p.rho[i] * p.alpha_jutzi[i] * b / (pow(p.e[i]/(E_0 * eta * eta) + 1.0, 2))
-                                      * exp(-alpha_till * (pow(rho_0 / (p.rho[i] * p.alpha_jutzi[i]) - 1.0, 2)))
-                                      + (E_cv - p.e[i]) * a * p.rho[i] * p.alpha_jutzi[i] + p.rho[i] * p.alpha_jutzi[i]
-                                      * b / (pow(p.e[i] / (E_0 * eta * eta) + 1.0, 2))) / (E_cv - E_iv);
-                        p.delpdelrho[i] = ((a * p.e[i] + exp(-alpha_till * (pow(rho_0 / (p.rho[i] * p.alpha_jutzi[i]) - 1.0, 2)))
-                                        * (2.0 * alpha_till * rho_0 / (p.rho[i] * p.rho[i] * p.alpha_jutzi[i]
-                                        * p.alpha_jutzi[i]) * (rho_0 / (p.rho[i] * p.alpha_jutzi[i]) - 1.0)
-                                        * (b * p.rho[i] * p.alpha_jutzi[i] * p.e[i] / (p.e[i] / (E_0 * eta * eta) + 1.0)
-                                        + A * mu * exp(-beta_till * (rho_0 / (p.rho[i] * p.alpha_jutzi[i]) - 1.0)))
-                                        + b * p.e[i] * (1.0 + 3.0 * p.e[i] / (E_0 * eta * eta)) / (pow(p.e[i] / (E_0 * eta * eta) + 1.0, 2))
-                                        + A * exp(-beta_till * (rho_0 / (p.rho[i] * p.alpha_jutzi[i]) - 1.0))
-                                        * (1.0 / rho_0 + beta_till / (p.rho[i] * p.alpha_jutzi[i]) - beta_till * rho_0
-                                        / (p.rho[i] * p.rho[i] * p.alpha_jutzi[i] * p.alpha_jutzi[i])))) * (p.e[i] - E_iv)
-                                        + (a * p.e[i] + p.e[i] * b * (1.0 + 3.0 * p.e[i]  / (E_0 * eta * eta))
-                                        / (pow(p.e[i] / (E_0 * eta * eta) + 1.0, 2))
-                                        + A / rho_0 + 2.0 * B / rho_0 * (eta - 1.0))
-                                        * (E_cv - p.e[i])) / (E_cv - E_iv);
-                    } else {
-                        printf("Deep trouble in pressure.\n");
-                        printf("p[%d].e = %e\n", i, p.e[i]);
-                        printf("E_iv: %e, E_cv: %e\n", E_iv, E_cv);
-                        pressure_solid = 0.0;
-                    }
-                }
-            } else if (matEOS[matId] == EOS_TYPE_JUTZI_MURNAGHAN) {
-                double rho_0 = matRho0[matId];
-                double n = matN[matId];
-                double K_0 = matBulkmodulus[matId];
-                double eta = p.rho[i] * p.alpha_jutzi[i] / rho_0;
+            double dalphadp_elastic = 0.0;     /* as in crushcurve_dalphadp() */
+#if ANEOS_VAPOR_NO_STRENGTH
+            int *phase_flag = &p_rhs.aneos_phase_flag[i];
+#else
+            int *phase_flag = NULL;
+#endif
 
-                if (eta < matRhoLimit[matId]) {
-                    pressure_solid = 0.0;
-                    p.delpdelrho[i] = 0.0;
-                } else {
-                    pressure_solid = K_0 / n * (pow(eta, n) - 1.0);
-                    p.delpdelrho[i] = K_0 / rho_0 * (pow(eta, n - 1.0));
-                }
-                p.delpdele[i] = 0.0;
-            } else if (matEOS[matId] == EOS_TYPE_JUTZI_ANEOS) {
-                 if (p.rho[i] <= 0.0) {
-                    pressure_solid = 0.0;
-                    p.delpdelrho[i] = 0.0;
-                    p.delpdele[i] = 0.0;
-#if ANEOS_VAPOR_NO_STRENGTH
-                    p_rhs.aneos_phase_flag[i] = ANEOS_PHASE_ONE_PHASE;
-#endif
-                    continue;
-                } 
-                /* find array-indices just below the actual values of rho and e */
-                i_rho = array_index(p.alpha_jutzi[i] * p.rho[i], aneos_rho_c+aneos_rho_id_c[matId], aneos_n_rho_c[matId]);
-                // check for underflow
-                if (i_rho < 0) {
-                    i_rho = (p.alpha_jutzi[i] * p.rho[i] < aneos_rho_c[aneos_rho_id_c[matId]]) ? 0 : aneos_n_rho_c[matId] - 2;
-                }
-                i_e = array_index(p.e[i], aneos_e_c+aneos_e_id_c[matId], aneos_n_e_c[matId]);
-                if (i_e < 0 && p.e[i] >= aneos_e_c[aneos_e_id_c[matId] + aneos_n_e_c[matId] - 1]) {
-                    /* e above table maximum: ideal gas fallback */
-                    pressure_solid = (aneos_gamma_c[matId] - 1.0) * p.rho[i] * p.alpha_jutzi[i] * p.e[i];
-                    p.delpdelrho[i] = (aneos_gamma_c[matId] - 1.0) * p.e[i];
-                    p.delpdele[i]   = (aneos_gamma_c[matId] - 1.0) * p.rho[i] * p.alpha_jutzi[i];
-#if DEBUG_PRESSURE
-                printf("ideal gas fallback for particle %d with rho=%g and e=%g\n", i, p.rho[i], p.e[i]);
-#endif
-#if ANEOS_VAPOR_NO_STRENGTH
-                    p_rhs.aneos_phase_flag[i] = ANEOS_PHASE_TWO_PHASE_LV;
-#endif
-                } else if (i_e < 0) {
-                    /* e below table minimum: clamp to cold curve */
-                    i_e = 0;
-                    bilinear_interpolation_from_linearized_plus_derivatives(p.alpha_jutzi[i] * p.rho[i], aneos_e_c[aneos_e_id_c[matId]], aneos_p_c+aneos_matrix_id_c[matId], aneos_rho_c+aneos_rho_id_c[matId], aneos_e_c+aneos_e_id_c[matId], i_rho, i_e, aneos_n_rho_c[matId], aneos_n_e_c[matId], &pressure_solid, &(p.delpdelrho[i]), &(p.delpdele[i]), i);
-#if ANEOS_VAPOR_NO_STRENGTH
-                    p_rhs.aneos_phase_flag[i] = aneos_phase_flag_c[aneos_matrix_id_c[matId] + i_rho * aneos_n_e_c[matId]];
-#endif
-                } else {
-                    /* interpolate (bi)linearly to obtain the pressure and dp/drho and dp/de */
-                    bilinear_interpolation_from_linearized_plus_derivatives(p.alpha_jutzi[i] * p.rho[i], p.e[i], aneos_p_c+aneos_matrix_id_c[matId], aneos_rho_c+aneos_rho_id_c[matId], aneos_e_c+aneos_e_id_c[matId], i_rho, i_e, aneos_n_rho_c[matId], aneos_n_e_c[matId], &pressure_solid, &(p.delpdelrho[i]), &(p.delpdele[i]), i);
-#if ANEOS_VAPOR_NO_STRENGTH
-                    p_rhs.aneos_phase_flag[i] = aneos_phase_flag_c[aneos_matrix_id_c[matId] + i_rho * aneos_n_e_c[matId] + i_e];
-#endif
-                }
+            /* pressure of the matrix material and its derivatives del p / del rho and del p / del e,
+             * the matrix EOS is evaluated at the matrix density alpha * rho */
+            if (palpha_matrix_eos(p.rho[i], p.alpha_jutzi[i], p.e[i], matId, &pressure_solid, &p.delpdelrho[i],
+                        &p.delpdele[i], phase_flag, i)) {
+                continue;
             }
-
             pressure = pressure_solid / p.alpha_jutzi[i]; /* from the P-alpha model */
             /* calculate the derivative dalpha / dpressure */
-            double dalphadp_elastic = 0.0;
-            // double c_0 = 5350.0; /* If dalpha_dp_elastic is NOT Zero then you need values for c_0 and c_e */
-            // double c_e = 4110.0;
-            // double h = 1 + (p.alpha_jutzi[i] - 1.0) * (c_e - c_0) / (c_0 * (alpha_e - 1.0));	  	/* needs to have c_e and c_0 set */
-            // dalphadp_elastic = p.alpha_jutzi[i] * p.alpha_jutzi[i] / (c_0 * c_0 * rho_0) * (1.0 - (1.0 / (h * h)));
-            p.dalphadp[i] = 0.0;
-            if (crushcurve_style == 0) {   // quadratic crush curve
-                if (pressure <= p_e) {
-                    p.dalphadp[i] = dalphadp_elastic;
-                } else if (pressure > p_e && pressure < p_s) {
-                    p.dalphadp[i] = - 2.0 * (alpha_0 - 1.0) * (p_s - pressure) / (pow((p_s - p_e), 2));
-                } else if (pressure >= p_s) {
-                    p.dalphadp[i] = 0.0;
-//                    p.alpha_jutzi[i] = 1.0;
-				}
-            } else if (crushcurve_style == 1) {   // real/steep crush curve
-                if (pressure <= p_e) {
-                    p.dalphadp[i] = dalphadp_elastic;
-                } else if (pressure > p_e && pressure < p_t) {
-                    p.dalphadp[i] = - ((alpha_0 - 1.0) / (alpha_e - 1.0)) * (alpha_e - alpha_t) * n1 * (pow(p_t - pressure, n1 - 1.0) / pow(p_t - p_e, n1))
-                                  - ((alpha_0 - 1.0) / (alpha_e - 1.0)) * (alpha_t - 1.0) * n2 * (pow(p_s - pressure, n2 - 1.0) / pow(p_s - p_e, n2));
-                } else if (pressure >= p_t && pressure < p_s) {
-                    p.dalphadp[i] = - ((alpha_0 - 1.0) / (alpha_e - 1.0)) * (alpha_t - 1.0) * n2 * (pow(p_s - pressure, n2 - 1.0) / pow(p_s - p_e, n2));
-                } else if (pressure >= p_s) {
-                    p.dalphadp[i] = 0.0;
-//                    p.alpha_jutzi[i] = 1.0;
-                }
-            } else if (crushcurve_style == 2) {  // Blum et al. 2023 experimental crush curve
-                // values will go to material.cfg eventually
-                // constants from Max rescaled from MPa to Pa
-                const double P0 = 0.044*1e6;
-                const double phi_max = 0.875;
-                const double x = 8.915;
-                const double a = 0;
-                const double b = 7e-4*1e-6;
-                // see doc/papers_and_models/porosity_models/crush_curve_Blum2023
-                // alpha = (P0/P+a)**(1/x+b/x*P) + 1/phi_max
-                // dalphadp = (P0/P + a)**(1/x+b/x*P) * (b/x*np.log(P0/P+a) - P0*(1/x+b/x*P)/(P**2*(P0/P)+a))
-                p.dalphadp[i] = 0.0;
-                //if (pressure > 0.0) {
-                if (pressure > 1e0) {
-                    p.dalphadp[i] = pow((P0/pressure + a), (1/x+b/x*pressure)) * (b/x*log(P0/pressure+a) -
-                                P0*(1/x+b/x*pressure)/(P0*pressure+a*pressure*pressure));
-                }
-                if (isnan(p.dalphadp[i])) {
-                    printf("ISNAN in pressure.cu: particle no. %d is killing the day.... with: p.dalphadp: %lf pressure: %.17lf\n", i, p.dalphadp[i], pressure);
-                }
-                if (isinf(p.dalphadp[i])) {
-                    printf("ISINF in pressure.cu: particle no. %d is killing the day.... with: p.dalphadp: %lf pressure: %.17lf\n", i, p.dalphadp[i], pressure);
-                }
-                // printf("p.dalphadp %lf pressure %lf", p.dalphadp[i], pressure);
-            } else if (crushcurve_style == 3) {  // Malamud 2023 experimental crush curve
-                // if (pressure > 6e0) { // valid for pressures > 6 Pa ...
-                if (pressure > 1e2) { // elastic pressure is given by the initial alpha0, see uri_crush_curve_plot.py
-                    // dalpha / dp = - 0.084 * ln(10) / (-P * (0.084 * ln(P) - 0.064 * ln(10))**2)
-                    p.dalphadp[i] = - 0.19341714781149988/(-pressure * (pow((0.084 * log(pressure) - 0.14736544595161893),2)));
-                }
-                if (isnan(p.dalphadp[i])) {
-                    printf("ISNAN in pressure.cu: particle no. %d is killing the day.... with: p.dalphadp: %lf pressure: %.17lf\n", i, p.dalphadp[i], pressure);
-                }
-                if (isinf(p.dalphadp[i])) {
-                    printf("ISINF in pressure.cu: particle no. %d is killing the day.... with: p.dalphadp: %lf pressure: %.17lf\n", i, p.dalphadp[i], pressure);
-                }
-
-            } else if (crushcurve_style == 4) {  // Malamud 2023 experimental crush curve, blue curve in figure 2-c
-                // if (pressure > 6e0) { // valid for pressures > 6 Pa ...
-                //if (pressure > 1e4) { // elastic pressure is given by the initial alpha0, see blue_curve_fig2c.py
-                const double a = 0.41;
-                const double b = 0.09;
-                const double pelastic_uri = 1e6 * pow(1/(a*alpha_0), 1./b);
-                //printf("pelastic uri: %le\n\n", pelastic_uri);
-                if (pressure > pelastic_uri) { // elastic pressure is given by the initial alpha0, see blue_curve_fig2c.py
-                // from VFF = a*p**b with a=0.41 and b=0.09 and p in MPa
-                    p.dalphadp[i] = -0.7611296717250695*pow(pressure, -1.09);
-                }
-                if (isnan(p.dalphadp[i])) {
-                    printf("ISNAN in pressure.cu: particle no. %d is killing the day.... with: p.dalphadp: %lf pressure: %.17lf\n", i, p.dalphadp[i], pressure);
-                }
-                if (isinf(p.dalphadp[i])) {
-                    printf("ISINF in pressure.cu: particle no. %d is killing the day.... with: p.dalphadp: %lf pressure: %.17lf\n", i, p.dalphadp[i], pressure);
-                }
+            p.dalphadp[i] = crushcurve_dalphadp(pressure, matId, i);
+#if PALPHA_ELASTIC_RELOADING
+            /* crushcurve_dalphadp() selects dalphadp from the pressure alone, as in Jutzi et al. (2008), eqs. (22)-(23),
+               where only unloading is elastic. Here a particle that has been unloaded lies below the crush curve,
+               alpha < alpha_cc(P), and reloads elastically until P reaches the crush curve again, see
+               PALPHA_ELASTIC_RELOADING in parameter.h. With dalphadp = dalphadp_elastic = 0, dalphadrho = 0 and
+               thus f = 1 below, and dalphadt = 0 in internal_forces.cu. */
+            if (p.alpha_jutzi[i] < crushcurve_alpha(pressure, matId) - PALPHA_ELASTIC_RELOADING_TOL) {
+                p.dalphadp[i] = dalphadp_elastic;
             }
+#endif
             p.dalphadrho[i] = ((pressure / (p.rho[i] * p.rho[i]) * p.delpdele[i] + p.alpha_jutzi[i] * p.delpdelrho[i]) * p.dalphadp[i])
                             / (p.alpha_jutzi[i] + p.dalphadp[i] * (pressure - p.rho[i] * p.delpdelrho[i]));
             p.f[i] = 1.0 + p.dalphadrho[i] * p.rho[i] / p.alpha_jutzi[i];
@@ -459,50 +568,10 @@ __global__ void calculatePressure() {
 #endif
 #if EPSALPHA_POROSITY
         } else if (EOS_TYPE_EPSILON == matEOS[matId]) {
-            double pressure_solid = 0.0;
-            double rho_0 = matTillRho0[matId];      /* parameters for Tillotson EOS -> calc pressure solid */
-            double eta = p.rho[i] * p.alpha_epspor[i] / rho_0;
-            double alpha_till = matTillAlpha[matId];
-            double beta_till = matTillBeta[matId];
-            double a = matTilla[matId];
-            double b = matTillb[matId];
-            double A = matTillA[matId];
-            double B = matTillB[matId];
-            double E_0 = matTillE0[matId];
-            double E_iv = matTillEiv[matId];
-            double E_cv = matTillEcv[matId];
-            if (eta < matRhoLimit[matId] && p.e[i] < E_cv) {
-                pressure_solid = 0.0;
-            } else {
-                mu = eta - 1.0;
-                if (p.e[i] <= E_iv || eta  >= 1.0) {
-                    pressure_solid = (a + b / (p.e[i] / (eta * eta * E_0) + 1.0))
-                                   * p.rho[i] * p.alpha_epspor[i] * p.e[i] + A * mu + B * mu * mu;
-                } else if (p.e[i] >= E_cv && eta >= 0.0) {
-                    pressure_solid = a * p.rho[i] * p.alpha_epspor[i] * p.e[i]
-                                   + (b * p.rho[i] * p.alpha_epspor[i] * p.e[i] / (p.e[i] / (eta * eta * E_0) + 1.0)
-                                   + A * mu * exp(-beta_till * (rho_0 / (p.rho[i] * p.alpha_epspor[i]) - 1.0)))
-                                   * exp(-alpha_till * (pow(rho_0 / (p.rho[i]
-                                   * p.alpha_epspor[i]) - 1.0, 2)));
-                } else if (p.e[i] > E_iv && p.e[i] < E_cv) {
-                    /* for intermediate states:
-                    * weighted average of pressures calculated by expanded
-                    * and compressed versions of Tillotson (both evaluated at e)
-                    */
-                    p1 = (a + b / (p.e[i] / (eta * eta * E_0) + 1.0))
-                       * p.rho[i] * p.alpha_epspor[i] * p.e[i] + A * mu + B * mu * mu;
-                    p2 = a * p.rho[i] * p.alpha_epspor[i] * p.e[i]
-                       + (b * p.rho[i] * p.alpha_epspor[i] * p.e[i] / (p.e[i] / (eta * eta * E_0) + 1.0)
-                       + A * mu * exp(-beta_till * (rho_0 / (p.rho[i] * p.alpha_epspor[i]) - 1.0)))
-                       * exp(-alpha_till * (pow(rho_0 / (p.rho[i] * p.alpha_epspor[i]) - 1.0, 2)));
-                    pressure_solid = ((p.e[i] - E_iv) * p2 + (E_cv - p.e[i]) * p1) / (E_cv - E_iv);
-                } else {
-                    printf("Deep trouble in pressure.\n");
-                    printf("p[%d].e = %e\n", i, p.e[i]);
-                    printf("E_iv: %e, E_cv: %e\n", E_iv, E_cv);
-                    pressure_solid = 0.0;
-                }
-            }
+            double pressure_solid, dpdrho, dpde;
+
+            /* the matrix EOS is evaluated at the matrix density alpha * rho */
+            tillotson_eos(p.rho[i] * p.alpha_epspor[i], p.e[i], matId, &pressure_solid, &dpdrho, &dpde);
             pressure = pressure_solid / p.alpha_epspor[i]; /* from the P-alpha model which is also used here */
             p.p[i] = pressure;
             //            printf("Particle: %d \t P: %e \t Alpha: %e \t Rho: %e \t E: %e \t Mu: %e\n", i, pressure, p.alpha_epspor[i], p.rho[i], p.e[i], mu);
@@ -573,9 +642,15 @@ __global__ void calculatePressure() {
             printf("ERROR. Found low-density weakening factor outside [0,1], with ldw_f = %e...\n", ldw_f);
         }
 # endif
+# if COLLINS_PLASTICITY_SIMPLE && MURDOCH_ENVELOPE
+        // limit negative pressures to the zero of the nonlinear envelope (at -cohesion/tan(phi_0))
+        if (p.p[i] < murdoch_p_zero(y_0, matInternalFriction[matId], matMurdochDtan[matId]))
+            p.p[i] = murdoch_p_zero(y_0, matInternalFriction[matId], matMurdochDtan[matId]);
+# else
         // limit negative pressures to value at zero of yield strength curve (at -cohesion)
         if( p.p[i] < -y_0)
             p.p[i] = -y_0;
+# endif
 #endif
 
 #if REAL_HYDRO

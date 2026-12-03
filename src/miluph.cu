@@ -28,6 +28,7 @@
 #include "kernel.h"
 #include "little_helpers.h"
 #include "rk2adaptive.h"
+#include "kdk.h"
 #include <cuda_runtime.h>
 
 #if HDF5IO
@@ -141,6 +142,12 @@ static void print_compile_information(void)
     strcpy(yesno, "no");
 #endif
     fprintf(stdout, "Solve continuity equation:\t  %s\n", yesno);
+#if DENSITY_DIFFUSION
+    fprintf(stdout, "    with delta-SPH density diffusion, delta = %g (DENSITY_DIFFUSION)\n", DENSITY_DIFFUSION_DELTA);
+#endif
+#if VIRTUAL_WALLS
+    fprintf(stdout, "    with fixed walls of dummy particles, Adami et al. (2012) (VIRTUAL_WALLS)\n");
+#endif
 #if NAVIER_STOKES
     strcpy(yesno, "yes");
 #else
@@ -216,6 +223,13 @@ static void print_compile_information(void)
     fprintf(stdout, "\n");
 #elif DRUCKER_PRAGER_PLASTICITY
     fprintf(stdout, "    Drucker-Prager");
+# if DRUCKER_PRAGER_FIT == DRUCKER_PRAGER_FIT_OUTER
+    fprintf(stdout, " (outer cone, fitted to triaxial compression)");
+# elif DRUCKER_PRAGER_FIT == DRUCKER_PRAGER_FIT_INNER
+    fprintf(stdout, " (inner cone, fitted to triaxial extension)");
+# elif DRUCKER_PRAGER_FIT == DRUCKER_PRAGER_FIT_INSCRIBED
+    fprintf(stdout, " (inscribed cone = plane-strain fit)");
+# endif
 # if VON_MISES_PLASTICITY
     fprintf(stdout, " + von Mises yield limit");
 # endif
@@ -227,7 +241,16 @@ static void print_compile_information(void)
 # endif
     fprintf(stdout, "\n");
 #elif COLLINS_PLASTICITY_SIMPLE
+# if MURDOCH_ENVELOPE
+    fprintf(stdout, "    simplified version of Collins model with the nonlinear failure envelope of Murdoch et al. "
+            "(2026) + Lundborg saturation + negative-pressure cap at the zero of the envelope "
+            "(i.e., no dynamic fragmentation/damage)\n");
+# else
     fprintf(stdout, "    simplified version of Collins model: only Lundborg yield strength curve + simple negative-pressure cap (i.e., no dynamic fragmentation/damage)\n");
+# endif
+# if YIELD_SMOOTHED_PRESSURE
+    fprintf(stdout, "    yield strength evaluated with the kernel average of the pressure (YIELD_SMOOTHED_PRESSURE)\n");
+# endif
 #elif VON_MISES_PLASTICITY
     fprintf(stdout, "    simple von Mises yield strength, independent of pressure\n");
 #endif
@@ -272,6 +295,11 @@ static void print_compile_information(void)
 #endif
                         "\n");
     fprintf(stdout, "Standard SPH artificial viscosity:\t  %s\n", yesno);
+#if INVISCID_SPH
+    fprintf(stdout, "    with time-dependent alpha (Cullen & Dehnen 2010, INVISCID_SPH), alpha_min = %g, l = %g, "
+            "start at alpha_%s\n", INVISCID_SPH_ALPHA_MIN, INVISCID_SPH_DECAY_L,
+            INVISCID_SPH_START_ALPHA_MIN ? "min" : "max (material alpha)");
+#endif
 #if XSPH
     strcpy(yesno, "yes");
 #else
@@ -306,6 +334,11 @@ static void print_compile_information(void)
     fprintf(stdout, "Boundary conditions:\n");
     fprintf(stdout, "    ghost boundaries:\t  %s\n", yesno);
     fprintf(stdout, "    boundary particle id: %d\n", BOUNDARY_PARTICLE_ID);
+    fprintf(stdout, "Barnes-Hut tree self-gravity (-s):\n");
+    fprintf(stdout, "    node expansion:\t  %s\n",
+            GRAVITY_QUADRUPOLE ? "monopole + quadrupole (GRAVITY_QUADRUPOLE)" : "monopole");
+    fprintf(stdout, "    open nodes within the softening length (GRAVITY_OPEN_SOFTENED_NODES):\t  %s\n",
+            GRAVITY_OPEN_SOFTENED_NODES ? "yes" : "no");
 
     fprintf(stdout, "I/O settings:\n");
 #if HDF5IO
@@ -604,7 +637,7 @@ void usage(char *name)
             "\t-f, --filename <name>\t\t Name of input data file (default: disk.0000).\n"
             "\t\t\t\t\t File name format is something like 'string'.XXXX, where XXXX means runlevel and zeros.\n"
             "\t\t\t\t\t By default, an ASCII input file is assumed (unless -X is used).\n"
-            "\t-F, --firsttimestep\t\t For rk2_adaptive, set initial timestep at integration start\n"
+            "\t-F, --firsttimestep\t\t For rk2_adaptive and kdk, set (an upper limit for) the initial timestep at integration start\n"
             "\t\t\t\t\t (default: maxtimestep, set by -M, or otherwise timeperstep, set by -t).\n"
             "\t-g, --decouplegravity\t\t Decouple hydro time scale from gravitational time scale.\n"
             "\t-G, --information\t\t Print information about detected Nvidia GPUs.\n"
@@ -614,13 +647,14 @@ void usage(char *name)
 #endif
             "\t-I, --integrator <name>\t\t Available options are 'euler' (1st order), 'euler_pc' and 'monaghan_pc' (2nd order),\n"
             "\t\t\t\t\t 'rk2_adaptive' (default, 2nd order with adaptive time step),\n"
-            "\t\t\t\t\t 'heun_rk4' (2nd order for sph coupled with fourth order for n-body).\n"
+            "\t\t\t\t\t 'heun_rk4' (2nd order for sph coupled with fourth order for n-body),\n"
+            "\t\t\t\t\t 'kdk' (2nd order kick-drift-kick, conserves angular momentum for torque-free forces).\n"
             "\t-k, --kernel <name>\t\t Set kernel function (default: 'cubic_spline').\n"
             "\t      \t\t\t\t Options: wendlandc2, wendlandc4, wendlandc6, cubic_spline, quintic_spline, spiky.\n"
             "\t-L, --angular_momentum <value> \t Check for conservation of angular momentum (default: off).\n"
             "\t\t\t\t\t Simulation stops once the relative difference between current and initial angular momentum is larger than <value>.\n"
             "\t-m, --materialconfig <name>\t Name of libconfig file including material config (default: material.cfg)\n"
-            "\t-M, --maxtimestep <value>\t Upper limit for the timestep (rk2_adaptive), or timestep size (euler), respectively.\n"
+            "\t-M, --maxtimestep <value>\t Upper limit for the timestep (rk2_adaptive, kdk), or timestep size (euler), respectively.\n"
             "\t-n, --num <int>\t\t\t Number of simulation steps (additional ones in case of restart).\n"
             "\t-Q, --precision <value>\t\t Precision of the rk2_adaptive integrator (default: 1e-5).\n"
             "\t-r, --restart\t\t\t Assume that ASCII input file (specified with -f) is old output file.\n"
@@ -1038,6 +1072,10 @@ int main(int argc, char *argv[])
         fprintf(stdout, "euler_pc\n");
         integrator = &predictor_corrector_euler;
         param.integrator_type = EULER_PC;
+    } else if (0 == strcmp(integrationscheme, "kdk")) {
+        fprintf(stdout, "kdk\n");
+        integrator = &kdk;
+        param.integrator_type = KDK;
     } else {
         fprintf(stderr, "Err. No such time integration scheme implemented yet.\n");
         exit(1);
@@ -1077,7 +1115,9 @@ int main(int argc, char *argv[])
     // print out self-gravity information
     fprintf(stdout, "Self-gravity: ");
     if (param.selfgravity) {
-        fprintf(stdout, "yes - calculated with Barnes Hut tree with theta: %g\n", treeTheta);
+        fprintf(stdout, "yes - calculated with Barnes Hut tree with theta: %g, %s, %s\n", treeTheta,
+                GRAVITY_QUADRUPOLE ? "monopole + quadrupole" : "monopole",
+                GRAVITY_OPEN_SOFTENED_NODES ? "nodes within softening length opened" : "standard opening criterion");
     } else if (param.directselfgravity) {
         fprintf(stdout, "yes - calculated using direct particle-particle force.\n");
     } else {
@@ -1143,6 +1183,8 @@ int main(int argc, char *argv[])
     // print information about time integrator settings
     if( param.integrator_type == RK2_ADAPTIVE )
         print_rk2_adaptive_settings();
+    if (param.integrator_type == KDK)
+        print_kdk_settings();
 
     // copy the particles to the GPU
     copy_particle_data_to_device();
@@ -1150,6 +1192,16 @@ int main(int argc, char *argv[])
         fprintf(stderr, "copying of childList to device failed\n");
         exit(1);
     }
+    if (cudaSuccess != cudaMemcpyToSymbol(nodeSmlMax, &nodeSmlMaxd, sizeof(void*))) {
+        fprintf(stderr, "copying of nodeSmlMax to device failed\n");
+        exit(1);
+    }
+#if GRAVITY_QUADRUPOLE
+    if (cudaSuccess != cudaMemcpyToSymbol(nodeQuadrupole, &nodeQuadrupoled, sizeof(void*))) {
+        fprintf(stderr, "copying of nodeQuadrupole to device failed\n");
+        exit(1);
+    }
+#endif
 
     // create conserved quantities logfile and write header
     if(param.hdf5input){

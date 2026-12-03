@@ -28,6 +28,14 @@
 #include "miluph.h"
 #include "pressure.h"
 #include "float.h"
+#if MURDOCH_ENVELOPE
+#include "murdoch_envelope.h"
+#endif
+#if YIELD_SMOOTHED_PRESSURE
+#include "kernel.h"
+
+extern __device__ SPH_kernel kernel;
+#endif
 
 
 #if PURE_REGOLITH
@@ -113,6 +121,68 @@ __global__ void plasticity()
 
 
 
+#if YIELD_SMOOTHED_PRESSURE
+/* kernel average of the pressure over the neighbours of the same material, Shepard-normalised:
+ *     p_yield_i = sum_j m_j/rho_j p_j W_ij / sum_j m_j/rho_j W_ij      (j = i included)
+ * used for the yield strength in plasticityModel; a separate kernel, since plasticityModel changes p (cap) */
+__global__ void smoothPressureForYield(int *interactions)
+{
+    int64_t interactions_index;
+    int i, inc, j, m, matId;
+    double dr[DIM], dWdr, W, dWdx[DIM], w, num, den;
+#if AVERAGE_KERNELS
+    double Wj;
+#else
+    double h;
+#endif
+
+    inc = blockDim.x * gridDim.x;
+    for (i = threadIdx.x + blockIdx.x * blockDim.x; i < numParticles; i += inc) {
+        matId = p_rhs.materialId[i];
+        /* plasticityModel reads p_yield of every particle */
+        if (matId == EOS_TYPE_IGNORE || matEOS[matId] == EOS_TYPE_IGNORE) {
+            p_rhs.p_yield[i] = p.p[i];
+            continue;
+        }
+        for (m = 0; m < DIM; m++)
+            dr[m] = 0.0;
+        W = 0.0;
+        kernel(&W, dWdx, &dWdr, dr, p.h[i]);
+        w = p.m[i] / p.rho[i] * W;
+        num = w * p.p[i];
+        den = w;
+        for (m = 0; m < p.noi[i]; m++) {
+            interactions_index = (int64_t)i * MAX_NUM_INTERACTIONS + m;
+            j = interactions[interactions_index];
+            if (p_rhs.materialId[j] != matId)
+                continue;
+            dr[0] = p.x[i] - p.x[j];
+#if DIM > 1
+            dr[1] = p.y[i] - p.y[j];
+#if DIM > 2
+            dr[2] = p.z[i] - p.z[j];
+#endif
+#endif
+            W = 0.0;
+#if AVERAGE_KERNELS
+            kernel(&W, dWdx, &dWdr, dr, p.h[i]);
+            Wj = 0.0;
+            kernel(&Wj, dWdx, &dWdr, dr, p.h[j]);
+            W = 0.5 * (W + Wj);
+#else
+            h = 0.5 * (p.h[i] + p.h[j]);
+            kernel(&W, dWdx, &dWdr, dr, h);
+#endif
+            w = p.m[j] / p.rho[j] * W;
+            num += w * p.p[j];
+            den += w;
+        }
+        p_rhs.p_yield[i] = den > 0.0 ? num / den : p.p[i];
+    }
+}
+#endif
+
+
 #if PLASTICITY
 __global__ void plasticityModel(void) {
     register int i, inc, d, e;
@@ -122,6 +192,9 @@ __global__ void plasticityModel(void) {
     register double A, B;   // Drucker-Prager constants
     register double mu_i, mu_d;  // coefficients of internal friction
     register int matId;
+#if COLLINS_PLASTICITY_SIMPLE
+    double p_y;     // pressure for the yield strength: p, or its kernel average with YIELD_SMOOTHED_PRESSURE
+#endif
 #if LOW_DENSITY_WEAKENING
     register double rho0, eta, ldw_f, ldw_eta_limit, ldw_alpha, ldw_beta, ldw_gamma;
 #endif
@@ -221,10 +294,27 @@ __global__ void plasticityModel(void) {
 # if LOW_DENSITY_WEAKENING
         y_0 *= ldw_f;   // reduce cohesion (locally)
 # endif
-        // Drucker-Prager constants from Mohr-Coulomb constants -> 3D!
-        A = 6. * y_0 * cos(matFrictionAngle[p_rhs.materialId[i]])
-                / (sqrt(3.) * (3. - sin(matFrictionAngle[p_rhs.materialId[i]])));
-        B = 2. * sin(matFrictionAngle[p_rhs.materialId[i]]) / (sqrt(3.) * (3. - sin(matFrictionAngle[p_rhs.materialId[i]])));
+        // Drucker-Prager constants from Mohr-Coulomb constants (friction angle phi, cohesion c),
+        // for the yield condition sqrt(J2) <= A + B*I_1 = A + 3*B*p, fitted according to DRUCKER_PRAGER_FIT:
+        //   OUTER:     cone through the compressive meridian (triaxial compression) of the MC pyramid
+        //   INNER:     cone through the tensile meridian (triaxial extension) of the MC pyramid
+        //   INSCRIBED: largest cone inside the MC pyramid, identical to the plane-strain fit
+        {
+            const double phi = matFrictionAngle[p_rhs.materialId[i]];
+            const double sphi = sin(phi);
+            const double cphi = cos(phi);
+#if DRUCKER_PRAGER_FIT == DRUCKER_PRAGER_FIT_OUTER
+            A = 6. * y_0 * cphi / (sqrt(3.) * (3. - sphi));
+            B = 2. * sphi / (sqrt(3.) * (3. - sphi));
+#elif DRUCKER_PRAGER_FIT == DRUCKER_PRAGER_FIT_INNER
+            A = 6. * y_0 * cphi / (sqrt(3.) * (3. + sphi));
+            B = 2. * sphi / (sqrt(3.) * (3. + sphi));
+#elif DRUCKER_PRAGER_FIT == DRUCKER_PRAGER_FIT_INSCRIBED
+            const double tphi = sphi / cphi;
+            A = 3. * y_0 / sqrt(9. + 12. * tphi * tphi);
+            B = tphi / sqrt(9. + 12. * tphi * tphi);
+#endif
+        }
 
         // yield strength determined by Drucker-Prager condition
         y = A + 3.0*p.p[i]*B;
@@ -293,13 +383,19 @@ __global__ void plasticityModel(void) {
 
         // here we apply a "cap on negative pressure release by damage"
         // negative pressure is foremost released by (1-damage), in line with the Grady-Kipp model, but only
-        // up to the residual tensile strength the material retains even when fully damaged, assumed to be -y_0_d
+        // up to the residual tensile strength the material retains even when fully damaged, assumed to be
+        // p_t = max(y_0_d, tensile_pressure_limit). tensile_pressure_limit (material.cfg, default 0) lets damaged
+        // material hold isotropic tension without shear strength (y_d stays 0 for p <= -y_0_d), e.g. to mimic
+        // a minimum (negative) pressure of the porous matrix as in Bern SPH.
         // note: modification by (1-damage) must be done only once (here), otherwise it would be cumulative
-        if( p.p[i] < -y_0_d ) {
-            if( (1.0-damage)*p.p[i] > -y_0_d ) {
-                p.p[i] = -y_0_d;
-            } else {
-                p.p[i] = (1.0-damage)*p.p[i];
+        {
+            double p_t = fmax(y_0_d, matTensilePressureLimit[p_rhs.materialId[i]]);
+            if( p.p[i] < -p_t ) {
+                if( (1.0-damage)*p.p[i] > -p_t ) {
+                    p.p[i] = -p_t;
+                } else {
+                    p.p[i] = (1.0-damage)*p.p[i];
+                }
             }
         }
 # else
@@ -312,6 +408,11 @@ __global__ void plasticityModel(void) {
         }
 
 #elif COLLINS_PLASTICITY_SIMPLE
+# if YIELD_SMOOTHED_PRESSURE
+        p_y = p_rhs.p_yield[i];
+# else
+        p_y = p.p[i];
+# endif
         y_0 = matCohesion[p_rhs.materialId[i]];
         y_M = matYieldStress[p_rhs.materialId[i]];
         mu_i = matInternalFriction[p_rhs.materialId[i]];
@@ -320,13 +421,31 @@ __global__ void plasticityModel(void) {
         y_0 *= ldw_f;   // reduce cohesion (locally)
 # endif
 
+# if MURDOCH_ENVELOPE
+        /* nonlinear failure envelope (Murdoch et al. 2026) with true cohesion y_0, see include/murdoch_envelope.h:
+           y = largest Mohr circle with centre p below the envelope (zero for p <= -y_0/tan(phi_0)), with the Lundborg
+           saturation towards y_M applied to the pressure-dependent part above y(p = 0) */
+        {
+            double dtan = matMurdochDtan[p_rhs.materialId[i]];
+            double sigma_h = matMurdochSigmaH[p_rhs.materialId[i]];
+            double y_p0 = murdoch_yield_strength(0.0, y_0, mu_i, dtan, sigma_h);
+
+            y = murdoch_yield_strength(p_y, y_0, mu_i, dtan, sigma_h);
+            if (y > y_p0)
+                y = y_p0 + (y - y_p0) / (1.0 + (y - y_p0) / (y_M - y_p0));
+
+            // negative-pressure cap at the zero of the envelope (tension cut-off)
+            if (p.p[i] < murdoch_p_zero(y_0, mu_i, dtan))
+                p.p[i] = murdoch_p_zero(y_0, mu_i, dtan);
+        }
+# else
         // Lundborg yield strength curve for p > 0
         // linear decrease to zero with slope = 1 for p < 0 (i.e., zero at -y_0)
-        if( p.p[i] > 0.0 ) {
-            y = y_0 + mu_i * p.p[i]
-                / (1.0 + mu_i * p.p[i]  / (y_M - y_0) );
-        } else if( p.p[i] > -y_0 ) {
-            y = y_0 + p.p[i];
+        if( p_y > 0.0 ) {
+            y = y_0 + mu_i * p_y
+                / (1.0 + mu_i * p_y  / (y_M - y_0) );
+        } else if( p_y > -y_0 ) {
+            y = y_0 + p_y;
         } else {
             y = 0.0;
         }
@@ -343,6 +462,7 @@ __global__ void plasticityModel(void) {
         // negative-pressure cap: limit negative pressures to value at zero of yield strength curve (at -cohesion)
         if( p.p[i] < -y_0 )
             p.p[i] = -y_0;
+# endif // MURDOCH_ENVELOPE
 
         // Drucker-Prager-like -> compare to sqrt(J2)
         if (J2 > 0.0) {
@@ -365,9 +485,15 @@ __global__ void plasticityModel(void) {
         // reduce whole yield/shear strength (locally)
         y *= ldw_f;
 # endif
-        // von Mises limit like
+        /* Radial return onto the von Mises yield surface sqrt(3 J2) = Y, following Wilkins (1964), as also used by
+           Libersky & Petschek (1991): f = Y / sqrt(3 J2).
+           Note: this explicitly differs from the form f = Y^2 / (3 J2) of Benz & Asphaug (1994, 1995), which was used
+           here before (and in Schaefer et al. 2016, eq. 17). The squared factor maps a trial state sqrt(3 J2) = Y + d
+           to Y^2 / (Y + d) ~ Y - d, i.e., inside the yield surface. In continuous plastic flow with an elastic stress
+           increment D per step, the limited stress then settles at about Y - D/2 instead of Y, a softening that is of
+           first order in the time step. */
         if (J2 > 0.0) {
-            mises_f = y*y/(3.0*J2);
+            mises_f = y / sqrt(3.0 * J2);
         }
 #endif  // plasticity models
 
@@ -376,6 +502,29 @@ __global__ void plasticityModel(void) {
             mises_f = 1.0;
         if (mises_f < 0) // actually, this should never happen
             mises_f = 0.0;
+
+        /* Equivalent plastic strain increment from the radial return. The deviator removed by
+           the limiter, (1 - f) S_trial, equals 2 G_eff times the plastic strain increment, hence
+               d(ep) = sqrt(2/3) (1 - f) |S_trial| / (2 G_eff) = (1 - f) sqrt(3 J2_trial) / (3 G_eff).
+           G_eff is the modulus with which p.S grows in dSdt (Hooke term). The update is
+           idempotent: on an already limited state f = 1 and nothing is added. Increments made
+           on intermediate integrator stages are discarded, since the integrators rebuild the
+           stage values of ep from the start-of-step value (edotp = 0). */
+        if (mises_f < 1.0) {
+            int mid = p_rhs.materialId[i];
+            double G_eff = matShearmodulus[mid];
+# if SIRONO_POROSITY
+            if (matEOS[mid] == EOS_TYPE_SIRONO)
+                G_eff = 0.5 * p.K[i];
+# endif
+# if PALPHA_POROSITY && STRESS_PALPHA_POROSITY
+            if (matEOS[mid] == EOS_TYPE_JUTZI || matEOS[mid] == EOS_TYPE_JUTZI_MURNAGHAN
+                || matEOS[mid] == EOS_TYPE_JUTZI_ANEOS)
+                G_eff /= p.alpha_jutzi[i];
+# endif
+            if (G_eff > 0.0)
+                p.ep[i] += (1.0 - mises_f) * sqrt(3.0 * J2) / (3.0 * G_eff);
+        }
 
         // remember the plastic lowering factor for later usage
         p_rhs.plastic_f[i] = mises_f;

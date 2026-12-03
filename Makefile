@@ -9,6 +9,13 @@ BUILD_DIR = build
 OBJ_DIR   = $(BUILD_DIR)/obj
 TARGET    = $(BUILD_DIR)/miluphcuda
 
+# directory layout
+SRC_DIR   = src
+INC_DIR   = include
+BUILD_DIR = build
+OBJ_DIR   = $(BUILD_DIR)/obj
+TARGET    = $(BUILD_DIR)/miluphcuda
+
 CFLAGS   = -c -std=c99 -O3 -DVERSION=\"$(GIT_VERSION)\" -fPIC
 #CFLAGS   = -c -std=c99 -g
 LDFLAGS  = -lm
@@ -25,6 +32,7 @@ NVCC   = ${CUDA_DIR}/bin/nvcc
 NVFLAGS  = -ccbin ${CC} -x cu -c -dc -O3  -Xcompiler "-O3 -pthread" -Wno-deprecated-gpu-targets -DVERSION=\"$(GIT_VERSION)\"  --ptxas-options=-v
 
 CUDA_LINK_FLAGS = -dlink
+CUDA_LINK_OBJ = $(OBJ_DIR)/cuLink.o
 CUDA_LINK_OBJ = $(OBJ_DIR)/cuLink.o
 
 
@@ -44,12 +52,14 @@ GPU_ARCH ?= -arch=sm_80
 
 CUDA_LIB      = ${CUDA_DIR}
 INCLUDE_DIRS += -I$(INC_DIR) -I$(CUDA_LIB)/include -I/usr/include/hdf5/serial -I/usr/lib/openmpi/include/
+INCLUDE_DIRS += -I$(INC_DIR) -I$(CUDA_LIB)/include -I/usr/include/hdf5/serial -I/usr/lib/openmpi/include/
 # if you use HDF5 I/O use the first, otherwise the second:
 LDFLAGS      += -Xlinker -rpath -Xlinker $(CUDA_LIB)/lib -Xlinker -rpath -Xlinker $(CUDA_LIB)/lib64 -ccbin ${CC} -L$(CUDA_LIB)/lib -L$(CUDA_LIB)/lib64 -L/usr/lib/x86_64-linux-gnu/hdf5/serial -lcudart -lpthread -lconfig -lhdf5
 #LDFLAGS      += -ccbin ${CC} -L$(CUDA_LIB)/lib64 -lcudart -lpthread -lconfig
 
 
 # default target
+all: $(TARGET)
 all: $(TARGET)
 
 # headers and object files
@@ -75,7 +85,14 @@ $(TARGET): $(OBJ) $(CUDA_OBJ) | $(BUILD_DIR)
 
 $(OBJ_DIR)/%.o: $(SRC_DIR)/%.c | $(OBJ_DIR)
 	$(CC) $(CFLAGS) $(INCLUDE_DIRS) -o $@ $<
+$(OBJ_DIR)/%.o: $(SRC_DIR)/%.c | $(OBJ_DIR)
+	$(CC) $(CFLAGS) $(INCLUDE_DIRS) -o $@ $<
 
+$(OBJ_DIR)/%.o: $(SRC_DIR)/%.cu | $(OBJ_DIR)
+	$(NVCC) $(GPU_ARCH) $(NVFLAGS) $(INCLUDE_DIRS) -o $@ $<
+
+$(BUILD_DIR) $(OBJ_DIR):
+	@mkdir -p $@
 $(OBJ_DIR)/%.o: $(SRC_DIR)/%.cu | $(OBJ_DIR)
 	$(NVCC) $(GPU_ARCH) $(NVFLAGS) $(INCLUDE_DIRS) -o $@ $<
 
@@ -83,7 +100,9 @@ $(BUILD_DIR) $(OBJ_DIR):
 	@mkdir -p $@
 
 .PHONY: all clean documentation
+.PHONY: all clean documentation
 clean:
+	@rm -rf	$(BUILD_DIR)
 	@rm -rf	$(BUILD_DIR)
 	@echo make clean: done
 

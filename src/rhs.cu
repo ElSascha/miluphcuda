@@ -45,7 +45,6 @@
 extern int flag_force_gravity_calc;
 extern int gravity_index;
 extern __device__ int movingparticles;
-extern __device__ int reset_movingparticles;
 
 extern __device__ volatile int maxNodeIndex;
 
@@ -322,6 +321,13 @@ void rightHandSide()
                     interactions)));
     cudaVerify(cudaDeviceSynchronize());
 #endif
+    // largest sml in each tree node, the bound for the neighbour search; after all changes of the sml above
+# if DEBUG_RHS
+    printf("calling calculateNodeSmlMax\n");
+# endif
+    cudaVerify(cudaMemset(nodeSmlMaxd, 0, memorySizeForTree));
+    cudaVerifyKernel((calculateNodeSmlMax<<<numberOfMultiprocessors * 4, NUM_THREADS_NEIGHBOURSEARCH>>>()));
+    cudaVerify(cudaDeviceSynchronize());
 #if DEAL_WITH_TOO_MANY_INTERACTIONS // make sure that a particle does not get more than MAX_NUM_INTERACTIONS
 # if DEBUG_RHS
     printf("calling nearNeighbourSearch_modify_sml\n");
@@ -365,8 +371,32 @@ void rightHandSide()
 # if DEBUG_RHS_RUNTIMES
     cudaEventRecord(start, 0);
 # endif
-    cudaVerifyKernel((calculateDensity<<<numberOfMultiprocessors * 4, NUM_THREADS_DENSITY>>>( interactions)));
-//    cudaVerifyKernel((calculateDensity<<<1,1>>>( interactions)));
+#if SML_CORRECTION
+    // iterate h = h(rho) for each particle; the interaction partners' smoothing lengths are read from a snapshot,
+    // since they are changed concurrently by the partners' threads (result independent of the thread order)
+    cudaVerifyKernel((snapshotSml<<<numberOfMultiprocessors * 4, NUM_THREADS_DENSITY>>>()));
+    cudaVerifyKernel((calculateDensity<<<numberOfMultiprocessors * 4, NUM_THREADS_DENSITY>>>(interactions, 1)));
+    cudaVerify(cudaDeviceSynchronize());
+    // during the iteration the interaction list of particle i was built with its new h_i but the partners' old
+    // smoothing lengths, so the lists are not necessarily symmetric and rho, Omega do not belong to the final
+    // smoothing lengths of the partners: redo the neighbour search with the final smoothing lengths (the sml
+    // has grown, so first the node bounds) and compute rho and Omega for them, without changing h anymore
+    cudaVerify(cudaMemset(nodeSmlMaxd, 0, memorySizeForTree));
+    cudaVerifyKernel((calculateNodeSmlMax<<<numberOfMultiprocessors * 4, NUM_THREADS_NEIGHBOURSEARCH>>>()));
+    cudaVerify(cudaDeviceSynchronize());
+# if DEAL_WITH_TOO_MANY_INTERACTIONS
+    cudaVerifyKernel((nearNeighbourSearch_modify_sml<<<numberOfMultiprocessors * 4, NUM_THREADS_NEIGHBOURSEARCH>>>(
+                    interactions)));
+# else
+    cudaVerifyKernel((nearNeighbourSearch<<<numberOfMultiprocessors * 4, NUM_THREADS_NEIGHBOURSEARCH>>>(
+                    interactions)));
+# endif
+    cudaVerify(cudaDeviceSynchronize());
+    cudaVerifyKernel((calculateDensity<<<numberOfMultiprocessors * 4, NUM_THREADS_DENSITY>>>(interactions, 0)));
+#else
+    cudaVerifyKernel((calculateDensity<<<numberOfMultiprocessors * 4, NUM_THREADS_DENSITY>>>(interactions, 0)));
+#endif // SML_CORRECTION
+//    cudaVerifyKernel((calculateDensity<<<1,1>>>(interactions, 0)));
 # if DEBUG_RHS_RUNTIMES
     cudaEventRecord(stop, 0);
     cudaEventSynchronize(stop);
@@ -390,6 +420,19 @@ void rightHandSide()
     totalTime += time[timerCounter++];
 # endif
     //cudaVerifyKernel((printTensorialCorrectionMatrix<<<1,1>>>( interactions)));
+#endif
+
+#if VIRTUAL_WALLS
+    /* velocity of the wall particles as seen by their neighbours, before the first loop over partner velocities */
+    cudaVerifyKernel((wallVelocity<<<numberOfMultiprocessors * 4, NUM_THREADS_128>>>(interactions)));
+    cudaVerify(cudaDeviceSynchronize());
+#endif
+
+#if PALPHA_POROSITY && PALPHA_RETURN_MAPPING
+    /* distention of the current state, needs the density from above and has to precede all uses of alpha (sound
+       speed, plasticity, pressure). The first rhs after an accepted step commits it as history, see porosity.cu. */
+    palpha_return_mapping(palpha_commit_pending);
+    palpha_commit_pending = FALSE;
 #endif
 
 #if DEBUG_RHS_RUNTIMES
@@ -471,36 +514,6 @@ void rightHandSide()
 #endif
 */
 
-    if (param.selfgravity) {
-#if DEBUG_RHS_RUNTIMES
-        cudaEventRecord(start, 0);
-#endif
-        cudaVerifyKernel((calculateCentersOfMass<<<1, NUM_THREADS_CALC_CENTER_OF_MASS>>>()));
-        cudaVerify(cudaDeviceSynchronize());
-#if DEBUG_RHS_RUNTIMES
-        cudaEventRecord(stop, 0);
-        cudaEventSynchronize(stop);
-        cudaEventElapsedTime(&time[timerCounter], start, stop);
-        printf("duration calc center of mass: %.7f ms\n", time[timerCounter]);
-        totalTime += time[timerCounter++];
-#endif
-    }
-
-#if INVISCID_SPH
-# if DEBUG_RHS_RUNTIMES
-    cudaEventRecord(start, 0);
-# endif
-    cudaVerifyKernel((betaviscosity<<<numberOfMultiprocessors * 4, NUM_THREADS_128>>>(
-		    interactions)));
-    cudaVerify(cudaDeviceSynchronize());
-# if DEBUG_RHS_RUNTIMES
-    cudaEventRecord(stop, 0);
-    cudaEventSynchronize(stop);
-    cudaEventElapsedTime(&time[timerCounter], start, stop);
-    printf("duration betaviscosity: %.7f ms\n", time[timerCounter]);
-    totalTime += time[timerCounter++];
-# endif
-#endif
 
 #if (SYMMETRIC_STRESSTENSOR || FRAGMENTATION || PLASTICITY)
 # if DEBUG_RHS_RUNTIMES
@@ -531,6 +544,21 @@ void rightHandSide()
     totalTime += time[timerCounter++];
 # endif
     fflush(stdout);
+#endif
+
+#if YIELD_SMOOTHED_PRESSURE
+# if DEBUG_RHS_RUNTIMES
+    cudaEventRecord(start, 0);
+# endif
+    cudaVerifyKernel((smoothPressureForYield<<<numberOfMultiprocessors * 4, NUM_THREADS_256>>>(interactions)));
+    cudaVerify(cudaDeviceSynchronize());
+# if DEBUG_RHS_RUNTIMES
+    cudaEventRecord(stop, 0);
+    cudaEventSynchronize(stop);
+    cudaEventElapsedTime(&time[timerCounter], start, stop);
+    printf("duration smoothPressureForYield: %.7f ms\n", time[timerCounter]);
+    totalTime += time[timerCounter++];
+# endif
 #endif
 
 #if PLASTICITY
@@ -641,6 +669,13 @@ void rightHandSide()
 # endif
 #endif
 
+#if VIRTUAL_WALLS
+    /* pressure, stress, density, sound speed of the wall particles from their neighbours, after the stress tensor
+       and the correction matrices of this rhs and before the loops that use them for partners */
+    cudaVerifyKernel((wallState<<<numberOfMultiprocessors * 4, NUM_THREADS_128>>>(interactions)));
+    cudaVerify(cudaDeviceSynchronize());
+#endif
+
 #if NAVIER_STOKES
 # if DEBUG_RHS_RUNTIMES
     cudaEventRecord(start, 0);
@@ -683,6 +718,39 @@ void rightHandSide()
     cudaEventSynchronize(stop);
     cudaEventElapsedTime(&time[timerCounter], start, stop);
     printf("duration artificial_stress: %.7f ms\n", time[timerCounter]);
+    totalTime += time[timerCounter++];
+# endif
+#endif
+
+#if INTEGRATE_SML && !SML_CORRECTION
+    /* dh/dt of all particles before internalForces(): the rate of the kernel sum density there needs dh/dt of the
+       interaction partners (see calculateSmlRate() in internal_forces.cu). Needs rho, the Shepard and the
+       tensorial correction of this evaluation, hence after those. */
+# if DEBUG_RHS_RUNTIMES
+    cudaEventRecord(start, 0);
+# endif
+    cudaVerifyKernel((calculateSmlRate<<<numberOfMultiprocessors * 4, NUM_THREADS_128>>>(interactions)));
+    cudaVerify(cudaDeviceSynchronize());
+# if DEBUG_RHS_RUNTIMES
+    cudaEventRecord(stop, 0);
+    cudaEventSynchronize(stop);
+    cudaEventElapsedTime(&time[timerCounter], start, stop);
+    printf("duration dh/dt: %.7f ms\n", time[timerCounter]);
+    totalTime += time[timerCounter++];
+# endif
+#endif
+
+#if DENSITY_DIFFUSION
+# if DEBUG_RHS_RUNTIMES
+    cudaEventRecord(start, 0);
+# endif
+    cudaVerifyKernel((densityGradientForDiffusion<<<numberOfMultiprocessors * 4, NUM_THREADS_256>>>(interactions)));
+    cudaVerify(cudaDeviceSynchronize());
+# if DEBUG_RHS_RUNTIMES
+    cudaEventRecord(stop, 0);
+    cudaEventSynchronize(stop);
+    cudaEventElapsedTime(&time[timerCounter], start, stop);
+    printf("duration densityGradientForDiffusion: %.7f ms\n", time[timerCounter]);
     totalTime += time[timerCounter++];
 # endif
 #endif
@@ -731,6 +799,22 @@ void rightHandSide()
 # endif
 #endif
 
+#if INVISCID_SPH
+    // shock indicator and rate of the viscosity alpha_i, needs the accelerations of this rhs (Cullen & Dehnen 2010)
+# if DEBUG_RHS_RUNTIMES
+    cudaEventRecord(start, 0);
+# endif
+    cudaVerifyKernel((inviscidSPHSwitch<<<numberOfMultiprocessors * 4, NUM_THREADS_128>>>(interactions)));
+    cudaVerify(cudaDeviceSynchronize());
+# if DEBUG_RHS_RUNTIMES
+    cudaEventRecord(stop, 0);
+    cudaEventSynchronize(stop);
+    cudaEventElapsedTime(&time[timerCounter], start, stop);
+    printf("duration inviscidSPHSwitch: %.7f ms\n", time[timerCounter]);
+    totalTime += time[timerCounter++];
+# endif
+#endif
+
 #if DEBUG_MISC
     if (param.verbose) fprintf(stdout, "checking for nans after internal_forces\n");
     fflush(stdout);
@@ -769,7 +853,6 @@ void rightHandSide()
 #endif
         if (changefraction > 1e-3) {
             flag_force_gravity_calc = 1;
-            cudaMemcpyToSymbol(reset_movingparticles, &flag_force_gravity_calc, sizeof(int));
         }
         /* free mem */
         cudaVerify(cudaFree(movingparticlesPerBlock));
@@ -793,9 +876,12 @@ void rightHandSide()
 #if DEBUG_GRAVITY
             fprintf(stdout, "calculating self-gravity using new tree\n");
 #endif
+            /* node masses and centres of mass are only needed for the tree walk, so skip them
+             * together with it; this overwrites the geometric node centres from buildTree() */
+            cudaVerifyKernel((calculateCentersOfMass<<<1, NUM_THREADS_CALC_CENTER_OF_MASS>>>()));
+            cudaVerify(cudaDeviceSynchronize());
             cudaVerifyKernel((selfgravity<<<16*numberOfMultiprocessors, NUM_THREADS_SELFGRAVITY>>>()));
             flag_force_gravity_calc = 0;
-            cudaMemcpyToSymbol(reset_movingparticles, &flag_force_gravity_calc, sizeof(int));
         } else {
 #if DEBUG_GRAVITY
             printf("skipping calculation of self-gravity, using values from last timestep\n");
@@ -838,6 +924,12 @@ void rightHandSide()
 
     // set dx/dt = v or dx/dt = v + dxsph/dt
     cudaVerifyKernel((setlocationchanges<<<4 * numberOfMultiprocessors, NUM_THREADS_512>>>(interactions)));
+
+#if VIRTUAL_WALLS
+    /* wall particles do not move: also the accelerations added after internalForces() */
+    cudaVerifyKernel((fixWallParticles<<<4 * numberOfMultiprocessors, NUM_THREADS_512>>>()));
+    cudaVerify(cudaDeviceSynchronize());
+#endif
 
 
 #if 0 // disabled, cms 2019-12-03: should be sufficient to do this at start of rhs

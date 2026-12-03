@@ -87,6 +87,13 @@ int allocate_particles_memory(struct Particle *a, int allocate_immutables)
 	cudaVerify(cudaMalloc((void**)&a->local_strain, memorySizeForParticles));
     cudaVerify(cudaMalloc((void**)&a->ep, memorySizeForParticles));
     cudaVerify(cudaMalloc((void**)&a->edotp, memorySizeForParticles));
+    cudaVerify(cudaMalloc((void**)&a->eps_tot, memorySizeForParticles));
+    cudaVerify(cudaMalloc((void**)&a->deps_totdt, memorySizeForParticles));
+    /* ghost/boundary slots are integrated but never get rates from internalForces */
+    cudaVerify(cudaMemset(a->ep, 0, memorySizeForParticles));
+    cudaVerify(cudaMemset(a->edotp, 0, memorySizeForParticles));
+    cudaVerify(cudaMemset(a->eps_tot, 0, memorySizeForParticles));
+    cudaVerify(cudaMemset(a->deps_totdt, 0, memorySizeForParticles));
 #endif
 
 #if NAVIER_STOKES
@@ -94,10 +101,8 @@ int allocate_particles_memory(struct Particle *a, int allocate_immutables)
 #endif
 
 #if INVISCID_SPH
-	cudaVerify(cudaMalloc((void**)&a->beta, memorySizeForParticles));
-	cudaVerify(cudaMalloc((void**)&a->beta_old, memorySizeForParticles));
-	cudaVerify(cudaMalloc((void**)&a->divv_old, memorySizeForParticles));
-	cudaVerify(cudaMalloc((void**)&a->dbetadt, memorySizeForParticles));
+	cudaVerify(cudaMalloc((void**)&a->av_alpha, memorySizeForParticles));
+	cudaVerify(cudaMalloc((void**)&a->dav_alphadt, memorySizeForParticles));
 #endif
 
 #if FRAGMENTATION
@@ -336,10 +341,11 @@ int copy_particles_derivatives_device_to_device(struct Particle *dst, struct Par
 #if SOLID
     cudaVerify(cudaMemcpy(dst->dSdt, src->dSdt, memorySizeForStress, cudaMemcpyDeviceToDevice));
     cudaVerify(cudaMemcpy(dst->edotp, src->edotp, memorySizeForParticles, cudaMemcpyDeviceToDevice));
+    cudaVerify(cudaMemcpy(dst->deps_totdt, src->deps_totdt, memorySizeForParticles, cudaMemcpyDeviceToDevice));
 #endif
 
 #if INVISCID_SPH
-	cudaVerify(cudaMemcpy(dst->dbetadt, src->dbetadt, memorySizeForParticles, cudaMemcpyDeviceToDevice));
+	cudaVerify(cudaMemcpy(dst->dav_alphadt, src->dav_alphadt, memorySizeForParticles, cudaMemcpyDeviceToDevice));
 #endif
 
 #if JC_PLASTICITY
@@ -496,15 +502,14 @@ int copy_particles_variables_device_to_device(struct Particle *dst, struct Parti
 #if SOLID
     cudaVerify(cudaMemcpy(dst->S, src->S, memorySizeForStress, cudaMemcpyDeviceToDevice));
     cudaVerify(cudaMemcpy(dst->ep, src->ep, memorySizeForParticles, cudaMemcpyDeviceToDevice));
+    cudaVerify(cudaMemcpy(dst->eps_tot, src->eps_tot, memorySizeForParticles, cudaMemcpyDeviceToDevice));
 #endif
 #if NAVIER_STOKES
     cudaVerify(cudaMemcpy(dst->Tshear, src->Tshear, memorySizeForStress, cudaMemcpyDeviceToDevice));
 #endif
 
 #if INVISCID_SPH
-    cudaVerify(cudaMemcpy(dst->beta, src->beta, memorySizeForParticles, cudaMemcpyDeviceToDevice));
-    cudaVerify(cudaMemcpy(dst->beta_old, src->beta_old, memorySizeForParticles, cudaMemcpyDeviceToDevice));
-    cudaVerify(cudaMemcpy(dst->divv_old, src->divv_old, memorySizeForParticles, cudaMemcpyDeviceToDevice));
+    cudaVerify(cudaMemcpy(dst->av_alpha, src->av_alpha, memorySizeForParticles, cudaMemcpyDeviceToDevice));
 #endif
 
 #if JC_PLASTICITY
@@ -622,10 +627,8 @@ int free_particles_memory(struct Particle *a, int free_immutables)
 #endif
 
 #if INVISCID_SPH
-	cudaVerify(cudaFree(a->beta));
-	cudaVerify(cudaFree(a->beta_old));
-	cudaVerify(cudaFree(a->divv_old));
-	cudaVerify(cudaFree(a->dbetadt));
+	cudaVerify(cudaFree(a->av_alpha));
+	cudaVerify(cudaFree(a->dav_alphadt));
 #endif
 
 #if TENSORIAL_CORRECTION
@@ -659,6 +662,8 @@ int free_particles_memory(struct Particle *a, int free_immutables)
 	cudaVerify(cudaFree(a->local_strain));
     cudaVerify(cudaFree(a->ep));
     cudaVerify(cudaFree(a->edotp));
+    cudaVerify(cudaFree(a->eps_tot));
+    cudaVerify(cudaFree(a->deps_totdt));
 #endif
 #if NAVIER_STOKES
 	cudaVerify(cudaFree(a->Tshear));
@@ -803,6 +808,9 @@ int init_allocate_memory(void)
     cudaVerify(cudaMallocHost((void**)&p_host.p, memorySizeForParticles));
     cudaVerify(cudaMallocHost((void**)&p_host.e, memorySizeForParticles));
     cudaVerify(cudaMallocHost((void**)&p_host.cs, memorySizeForParticles));
+#if INVISCID_SPH
+    cudaVerify(cudaMallocHost((void**)&p_host.av_alpha, memorySizeForParticles));
+#endif
 
 #if GRAVITATING_POINT_MASSES
 	cudaVerify(cudaMallocHost((void**)&pointmass_host.x, memorySizeForPointmasses));
@@ -867,10 +875,9 @@ int init_allocate_memory(void)
 #endif
 
 #if INVISCID_SPH
-	cudaVerify(cudaMalloc((void**)&p_device.beta, memorySizeForParticles));
-	cudaVerify(cudaMalloc((void**)&p_device.beta_old, memorySizeForParticles));
-	cudaVerify(cudaMalloc((void**)&p_device.divv_old, memorySizeForParticles));
-	cudaVerify(cudaMalloc((void**)&p_device.dbetadt, memorySizeForParticles));
+	cudaVerify(cudaMalloc((void**)&p_device.av_alpha, memorySizeForParticles));
+	cudaVerify(cudaMalloc((void**)&p_device.dav_alphadt, memorySizeForParticles));
+	cudaVerify(cudaMalloc((void**)&p_device.av_alpha_loc, memorySizeForParticles));
 #endif
 
 #if TENSORIAL_CORRECTION
@@ -880,6 +887,19 @@ int init_allocate_memory(void)
 
 #if SHEPARD_CORRECTION
 	cudaVerify(cudaMalloc((void**)&p_device.shepard_correction, memorySizeForParticles));
+#endif
+
+#if DENSITY_DIFFUSION
+	cudaVerify(cudaMalloc((void**)&p_device.drho_grad, memorySizeForParticles*DIM));
+#endif
+
+#if VIRTUAL_WALLS
+	cudaVerify(cudaMalloc((void**)&p_device.v_wall, memorySizeForParticles*DIM));
+	cudaVerify(cudaMemset(p_device.v_wall, 0, memorySizeForParticles*DIM));
+#endif
+
+#if YIELD_SMOOTHED_PRESSURE
+	cudaVerify(cudaMalloc((void**)&p_device.p_yield, memorySizeForParticles));
 #endif
 
 #if INTEGRATE_ENERGY
@@ -902,6 +922,17 @@ int init_allocate_memory(void)
     cudaVerify(cudaMallocHost((void**)&p_host.ep, memorySizeForParticles));
     cudaVerify(cudaMalloc((void**)&p_device.ep, memorySizeForParticles));
     cudaVerify(cudaMalloc((void**)&p_device.edotp, memorySizeForParticles));
+    cudaVerify(cudaMallocHost((void**)&p_host.eps_tot, memorySizeForParticles));
+    cudaVerify(cudaMalloc((void**)&p_device.eps_tot, memorySizeForParticles));
+    cudaVerify(cudaMalloc((void**)&p_device.deps_totdt, memorySizeForParticles));
+    /* the whole buffer (maxNumberOfParticles) is copied to the device, but only the first
+       numberOfParticles entries are read from file; ghost/boundary slots must start at zero */
+    memset(p_host.ep, 0, memorySizeForParticles);
+    memset(p_host.eps_tot, 0, memorySizeForParticles);
+    cudaVerify(cudaMemset(p_device.ep, 0, memorySizeForParticles));
+    cudaVerify(cudaMemset(p_device.edotp, 0, memorySizeForParticles));
+    cudaVerify(cudaMemset(p_device.eps_tot, 0, memorySizeForParticles));
+    cudaVerify(cudaMemset(p_device.deps_totdt, 0, memorySizeForParticles));
 #endif
 
 #if NAVIER_STOKES
@@ -967,6 +998,15 @@ int init_allocate_memory(void)
 	cudaVerify(cudaMalloc((void**)&p_device.delpdelrho, memorySizeForParticles));
 	cudaVerify(cudaMalloc((void**)&p_device.delpdele, memorySizeForParticles));
 	cudaVerify(cudaMalloc((void**)&p_device.cs_old, memorySizeForParticles));
+# if PALPHA_RETURN_MAPPING
+    cudaVerify(cudaMalloc((void**)&p_device.alpha_jutzi_hist, memorySizeForParticles));
+# endif
+#endif
+
+#if ANEOS_VAPOR_NO_STRENGTH
+    cudaVerify(cudaMalloc((void**)&p_device.aneos_phase_flag, memorySizeForInteractions));
+    // set the initial phase flag to 0 (will be overwritten for each rhs anyways in pressure.cu)
+    cudaVerify(cudaMemset(p_device.aneos_phase_flag, 0, memorySizeForInteractions));
 #endif
 
 #if ANEOS_VAPOR_NO_STRENGTH
@@ -1053,6 +1093,8 @@ int init_allocate_memory(void)
 
 #if SML_CORRECTION
 	cudaVerify(cudaMalloc((void**)&p_device.sml_omega, memorySizeForParticles));
+	// only needed as p_rhs.h_snapshot in calculateDensity(), not for the integrator stages
+	cudaVerify(cudaMalloc((void**)&p_device.h_snapshot, memorySizeForParticles));
 #endif
 
 	cudaVerify(cudaMalloc((void**)&p_device.rho, memorySizeForParticles));
@@ -1078,6 +1120,12 @@ int init_allocate_memory(void)
 
 	cudaVerify(cudaMalloc((void**)&interactions, memorySizeForInteractions*MAX_NUM_INTERACTIONS));
 	cudaVerify(cudaMalloc((void**)&childListd, memorySizeForChildren));
+	cudaVerify(cudaMalloc((void**)&nodeSmlMaxd, memorySizeForTree));
+#if GRAVITY_QUADRUPOLE
+	// only inner nodes, indexed like childList (see QUADRUPOLE_INDEX in tree.h)
+	cudaVerify(cudaMalloc((void**)&nodeQuadrupoled,
+                NUM_QUADRUPOLE_COMPONENTS * (numberOfNodes-numberOfRealParticles) * sizeof(double)));
+#endif
 #if DIM > 2
 	cudaVerify(cudaMalloc((void**)&p_device.z, memorySizeForTree));
 	cudaVerify(cudaMalloc((void**)&p_device.g_z, memorySizeForParticles));
@@ -1154,6 +1202,7 @@ int copy_particle_data_to_device()
 #if SOLID
 	cudaVerify(cudaMemcpy(p_device.S, p_host.S, memorySizeForStress, cudaMemcpyHostToDevice));
     cudaVerify(cudaMemcpy(p_device.ep, p_host.ep, memorySizeForParticles, cudaMemcpyHostToDevice));
+    cudaVerify(cudaMemcpy(p_device.eps_tot, p_host.eps_tot, memorySizeForParticles, cudaMemcpyHostToDevice));
 #endif
 #if NAVIER_STOKES
 	cudaVerify(cudaMemcpy(p_device.Tshear, p_host.Tshear, memorySizeForStress, cudaMemcpyHostToDevice));
@@ -1323,15 +1372,19 @@ int free_memory()
 	cudaVerify(cudaFree(p_device.muijmax));
 #endif
 #if INVISCID_SPH
-	cudaVerify(cudaFree(p_device.beta));
-	cudaVerify(cudaFree(p_device.beta_old));
-	cudaVerify(cudaFree(p_device.divv_old));
+	cudaVerify(cudaFree(p_device.av_alpha));
+	cudaVerify(cudaFree(p_device.dav_alphadt));
+	cudaVerify(cudaFree(p_device.av_alpha_loc));
 #endif
 	cudaVerify(cudaFree(interactions));
 	cudaVerify(cudaFree(p_device.materialId));
 	cudaVerify(cudaFree(p_device.materialId0));
 	cudaVerify(cudaFree(p_device.deactivate_me_flag));
 	cudaVerify(cudaFree(childListd));
+	cudaVerify(cudaFree(nodeSmlMaxd));
+#if GRAVITY_QUADRUPOLE
+	cudaVerify(cudaFree(nodeQuadrupoled));
+#endif
 #if DIM > 2
 	cudaVerify(cudaFree(p_device.z));
 	cudaVerify(cudaFree(p_device.g_z));
@@ -1354,6 +1407,18 @@ int free_memory()
 	cudaVerify(cudaFree(p_device.shepard_correction));
 #endif
 
+#if DENSITY_DIFFUSION
+	cudaVerify(cudaFree(p_device.drho_grad));
+#endif
+
+#if VIRTUAL_WALLS
+	cudaVerify(cudaFree(p_device.v_wall));
+#endif
+
+#if YIELD_SMOOTHED_PRESSURE
+	cudaVerify(cudaFree(p_device.p_yield));
+#endif
+
 #if INTEGRATE_ENERGY
 	cudaVerify(cudaFreeHost(p_host.dedt));
 	cudaVerify(cudaFree(p_device.dedt));
@@ -1367,6 +1432,7 @@ int free_memory()
 #endif
 #if SML_CORRECTION
 	cudaVerify(cudaFree(p_device.sml_omega));
+	cudaVerify(cudaFree(p_device.h_snapshot));
 #endif
 
 #if NAVIER_STOKES
@@ -1377,6 +1443,7 @@ int free_memory()
 #if SOLID
 	cudaVerify(cudaFree(p_device.S));
     cudaVerify(cudaFreeHost(p_host.ep));
+    cudaVerify(cudaFreeHost(p_host.eps_tot));
 	cudaVerify(cudaFree(p_device.dSdt));
 	cudaVerify(cudaFreeHost(p_host.S));
 	cudaVerify(cudaFreeHost(p_host.dSdt));
@@ -1386,6 +1453,8 @@ int free_memory()
 	cudaVerify(cudaFree(p_device.sigma));
     cudaVerify(cudaFree(p_device.ep));
     cudaVerify(cudaFree(p_device.edotp));
+    cudaVerify(cudaFree(p_device.eps_tot));
+    cudaVerify(cudaFree(p_device.deps_totdt));
 #endif
 #if ARTIFICIAL_STRESS
 	cudaVerify(cudaFree(p_device.R));
@@ -1424,6 +1493,9 @@ int free_memory()
 #if PALPHA_POROSITY
 	cudaVerify(cudaFree(p_device.alpha_jutzi));
 	cudaVerify(cudaFree(p_device.alpha_jutzi_old));
+# if PALPHA_RETURN_MAPPING
+    cudaVerify(cudaFree(p_device.alpha_jutzi_hist));
+# endif
 	cudaVerify(cudaFree(p_device.pold));
 	cudaVerify(cudaFree(p_device.dalphadt));
 	cudaVerify(cudaFree(p_device.dalphadp));
@@ -1485,9 +1557,7 @@ int free_memory()
 	cudaVerify(cudaFreeHost(p_host.cs_max));
 #endif
 #if INVISCID_SPH
-	cudaVerify(cudaFreeHost(p_host.beta));
-	cudaVerify(cudaFreeHost(p_host.beta_old));
-	cudaVerify(cudaFreeHost(p_host.divv_old));
+	cudaVerify(cudaFreeHost(p_host.av_alpha));
 #endif
 #if PALPHA_POROSITY
 	cudaVerify(cudaFreeHost(p_host.alpha_jutzi));

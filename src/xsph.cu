@@ -63,7 +63,7 @@ __global__ void calculateXSPHchanges(int *interactions)
     inc = blockDim.x * gridDim.x;
     // particle loop to smooth velocity field
     for (i = threadIdx.x + blockIdx.x * blockDim.x; i < numParticles; i += inc) {
-        if (EOS_TYPE_IGNORE == matEOS[p_rhs.materialId[i]] || EOS_TYPE_IGNORE == p_rhs.materialId[i]) {
+        if (EOS_TYPE_IGNORE == p_rhs.materialId[i] || EOS_TYPE_IGNORE == matEOS[p_rhs.materialId[i]]) {
                 continue;
         }
         numInteractions = p.noi[i];
@@ -88,13 +88,12 @@ __global__ void calculateXSPHchanges(int *interactions)
             j = interactions[interactions_index];
 
             // if j is brush, continue
-            if (EOS_TYPE_IGNORE == matEOS[p_rhs.materialId[j]] || EOS_TYPE_IGNORE == p_rhs.materialId[j]) {
+            if (EOS_TYPE_IGNORE == p_rhs.materialId[j] || EOS_TYPE_IGNORE == matEOS[p_rhs.materialId[j]]) {
                 continue;
             }
 
-#if VARIABLE_SML
+            // symmetric in i and j
             hbar = 0.5*(p.h[i] + p.h[j]);
-#endif
 
             dx[0] = p.x[i] - p.x[j];
 #if DIM > 1
@@ -125,6 +124,18 @@ __global__ void calculateXSPHchanges(int *interactions)
 #if DIM == 3
             dvz = vz - p.vz[j];
 #endif
+#endif
+#if VIRTUAL_WALLS
+            // wall particle: the velocity extrapolated in wallVelocity()
+            if (matWallType[p_rhs.materialId[j]]) {
+                dvx = vx - p_rhs.v_wall[j*DIM];
+# if DIM > 1
+                dvy = vy - p_rhs.v_wall[j*DIM+1];
+#  if DIM == 3
+                dvz = vz - p_rhs.v_wall[j*DIM+2];
+#  endif
+# endif
+            }
 #endif
             p.xsphvx[i] -= p.m[j] / (0.5 * (p.rho[i] + p.rho[j])) * W * dvx;
 #if DIM > 1

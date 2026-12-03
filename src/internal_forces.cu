@@ -37,6 +37,152 @@
 extern __constant__ int isRelaxationRun;
 extern __device__ SPH_kernel kernel;
 
+
+#if INTEGRATE_SML && !SML_CORRECTION
+/*
+ * Rate of change of the smoothing length (Benz 1990), h ~ rho^(-1/DIM):
+ *
+ *     dh_i/dt = h_i/DIM (div v)_i = - h_i/DIM sum_j m_j/rho_j (v_i - v_j) . grad_i W_ij
+ *
+ * (with TENSORIAL_CORRECTION_FOR_DRHODT: corrected gradient B_i grad_i W_ij and m_j/TC_RHO(i, j)).
+ *
+ * This sum was accumulated in the neighbour loop of internalForces() before. It has its own kernel, called right
+ * before internalForces(), because the rate of the kernel sum density in internalForces() needs dh/dt of the
+ * interaction partners, too:
+ *
+ *     rho_i = m_i W(0, h_i) + sum_j m_j W(r_ij, h_ij),   h_ij = (h_i + h_j)/2   (density.cu)
+ *
+ *     drho_i/dt = sum_j m_j (v_i - v_j) . grad_i W_ij
+ *               + sum_j m_j dW/dh(r_ij, h_ij) (dh_i/dt + dh_j/dt)/2 + m_i dW/dh(0, h_i) dh_i/dt
+ *
+ * Within internalForces(), dh_j/dt is computed by another thread at the same time and is not available. With the
+ * former approximation dh_j/dt = dh_i/dt, the error of drho/dt was a few to ~10 percent where dh/dt varies between
+ * neighbours (strongest at shock fronts). drho/dt of a kernel sum density enters only the distention evolution
+ * of the p-alpha model (density_via_kernel_sum); the integration of h is not changed by this split.
+ *
+ * Kernel evaluation (symmetric h_ij or AVERAGE_KERNELS), Shepard correction, tensorial correction, the particles
+ * that are skipped and the order of summation are the same as in internalForces() before, so dh/dt is the same
+ * up to floating point contraction by the compiler.
+ *
+ * Particles without interactions and skipped particles keep dh/dt = 0 from zero_all_derivatives(). Only the real
+ * particles are processed; for ghost particles (GHOST_BOUNDARIES), internalForces() uses the rate of the real
+ * particle they mirror.
+ */
+__global__ void calculateSmlRate(int *interactions)
+{
+    int i, j, k, d, inc, matId;
+    int64_t interactions_index;
+    double dhdt;
+    double dr[DIM], dv[DIM];
+    double W, dWdr, dWdx[DIM];
+#if AVERAGE_KERNELS
+    double Wj, dWdrj, dWdxj[DIM];
+#endif
+#if TENSORIAL_CORRECTION && TENSORIAL_CORRECTION_FOR_DRHODT
+    int dd;
+    double dWdx_corr_i[DIM];
+#endif
+    double sml;
+    double vvnablaW;
+
+    inc = blockDim.x * gridDim.x;
+    for (i = threadIdx.x + blockIdx.x * blockDim.x; i < numRealParticles; i += inc) {
+        // same particles as in internalForces()
+        matId = p_rhs.materialId[i];
+        if (matId == BOUNDARY_PARTICLE_ID) continue;
+        if (matId == EOS_TYPE_IGNORE || EOS_TYPE_IGNORE == matEOS[matId]) {
+            continue;
+        }
+#if VIRTUAL_WALLS
+        if (matWallType[matId]) {
+            p.dhdt[i] = 0.0;
+            continue;
+        }
+#endif
+
+        dhdt = 0.0;
+        for (k = 0; k < p.noi[i]; k++) {
+            interactions_index = (int64_t)i * MAX_NUM_INTERACTIONS + k;
+            j = interactions[interactions_index];
+            if (p_rhs.materialId[j] == EOS_TYPE_IGNORE || EOS_TYPE_IGNORE == matEOS[p_rhs.materialId[j]]) {
+                continue;
+            }
+
+            sml = 0.5*(p.h[i] + p.h[j]);
+            dr[0] = p.x[i] - p.x[j];
+            dv[0] = p.vx[i] - p.vx[j];
+#if DIM > 1
+            dr[1] = p.y[i] - p.y[j];
+            dv[1] = p.vy[i] - p.vy[j];
+# if DIM > 2
+            dr[2] = p.z[i] - p.z[j];
+            dv[2] = p.vz[i] - p.vz[j];
+# endif
+#endif
+#if VIRTUAL_WALLS
+            if (matWallType[p_rhs.materialId[j]]) {
+                dv[0] = p.vx[i] - p_rhs.v_wall[j*DIM];
+# if DIM > 1
+                dv[1] = p.vy[i] - p_rhs.v_wall[j*DIM+1];
+#  if DIM > 2
+                dv[2] = p.vz[i] - p_rhs.v_wall[j*DIM+2];
+#  endif
+# endif
+            }
+#endif
+
+#if AVERAGE_KERNELS
+            kernel(&W, dWdx, &dWdr, dr, p.h[i]);
+            kernel(&Wj, dWdxj, &dWdrj, dr, p.h[j]);
+# if SHEPARD_CORRECTION
+            for (d = 0; d < DIM; d++) {
+                dWdx[d] /= p_rhs.shepard_correction[i];
+                dWdxj[d] /= p_rhs.shepard_correction[j];
+            }
+# endif
+            for (d = 0; d < DIM; d++) {
+                dWdx[d] = 0.5 * (dWdx[d] + dWdxj[d]);
+            }
+#else
+            kernel(&W, dWdx, &dWdr, dr, sml);
+# if SHEPARD_CORRECTION
+            for (d = 0; d < DIM; d++) {
+                dWdx[d] /= p_rhs.shepard_correction[i];
+            }
+# endif
+#endif // AVERAGE_KERNELS
+
+#if TENSORIAL_CORRECTION && TENSORIAL_CORRECTION_FOR_DRHODT
+            for (d = 0; d < DIM; d++) {
+                dWdx_corr_i[d] = 0.0;
+                for (dd = 0; dd < DIM; dd++) {
+                    dWdx_corr_i[d] += p_rhs.tensorialCorrectionMatrix[i*DIM*DIM + d*DIM + dd] * dWdx[dd];
+                }
+            }
+            vvnablaW = 0.0;
+            for (d = 0; d < DIM; d++) {
+                vvnablaW += dv[d] * dWdx_corr_i[d];
+            }
+            // minus since vvnablaW is (v_i - v_j) . grad W_ij
+            dhdt -= 1./DIM * p.h[i] * p.m[j]/TC_RHO(i, j) * vvnablaW;
+#else
+            vvnablaW = dv[0] * dWdx[0];
+# if DIM > 1
+            vvnablaW += dv[1] * dWdx[1];
+#  if DIM > 2
+            vvnablaW += dv[2] * dWdx[2];
+#  endif
+# endif
+            // minus since vvnablaW is (v_i - v_j) . grad W_ij
+            dhdt -= 1./DIM * p.h[i] * p.m[j]/p.rho[j] * vvnablaW;
+#endif
+        }
+        p.dhdt[i] = dhdt;
+    }
+}
+#endif // INTEGRATE_SML && !SML_CORRECTION
+
+
 //__launch_bounds__(64, 16)
 __global__ void internalForces(int *interactions) {
     register int64_t interactions_index;
@@ -106,6 +252,18 @@ __global__ void internalForces(int *interactions) {
 #endif
 
     double drhodt;
+    /* for densities determined via kernel sum (INTEGRATE_DENSITY 0, or density_via_kernel_sum in material.cfg):
+       drhodt is computed as the exact time derivative of that sum, see below */
+    int rho_via_kernel_sum;
+    double vvnablaW_raw;
+#if INTEGRATE_SML && !SML_CORRECTION
+    // index of the particle that carries dh/dt for the interaction partner j (j itself, or for a ghost particle
+    // the real particle it mirrors)
+    int jh;
+#endif
+#if SHEPARD_CORRECTION && AVERAGE_KERNELS
+    double dWdx_raw[DIM];
+#endif
 
 #if INTEGRATE_ENERGY
     double dedt;
@@ -140,9 +298,19 @@ __global__ void internalForces(int *interactions) {
     for (i = threadIdx.x + blockIdx.x * blockDim.x; i < numRealParticles; i += inc) {
 
         matId = p_rhs.materialId[i];
+#if SOLID
+        /* set before any of the continue statements below, so that skipped particles
+           do not integrate uninitialized rates */
+        p.deps_totdt[i] = 0.0;
+# if !JC_PLASTICITY
+        /* the equivalent plastic strain p.ep is accumulated directly in plasticityModel()
+           from the radial return; it is not integrated as an ODE, hence edotp = 0 */
+        p.edotp[i] = 0.0;
+# endif
+#endif
         //do nothing for boundary particles
         if (matId == BOUNDARY_PARTICLE_ID) continue;
-        if (EOS_TYPE_IGNORE == matEOS[p_rhs.materialId[i]] || matId == EOS_TYPE_IGNORE) {
+        if (matId == EOS_TYPE_IGNORE || EOS_TYPE_IGNORE == matEOS[p_rhs.materialId[i]]) {
                 continue;
         }
 
@@ -163,10 +331,16 @@ __global__ void internalForces(int *interactions) {
         sml1 = p.h[i];
 
         drhodt = 0;
+#if INTEGRATE_DENSITY
+        rho_via_kernel_sum = matdensity_via_kernel_sum[matId];
+#else
+        rho_via_kernel_sum = 1;
+#endif
 #if INTEGRATE_ENERGY
         dedt = 0;
 #endif
-#if INTEGRATE_SML
+#if INTEGRATE_SML && SML_CORRECTION
+        // without SML_CORRECTION, dh/dt is computed before this kernel in calculateSmlRate() and must not be reset
         p.dhdt[i] = 0.0;
 #endif
 
@@ -225,7 +399,7 @@ __global__ void internalForces(int *interactions) {
 #if INTEGRATE_ENERGY
         p.dedt[i] = 0.0;
 #endif
-#if INTEGRATE_SML
+#if INTEGRATE_SML && SML_CORRECTION
         p.dhdt[i] = 0.0;
 #endif
 #if FRAGMENTATION
@@ -236,6 +410,12 @@ __global__ void internalForces(int *interactions) {
 #endif
 #if PALPHA_POROSITY
         p.dalphadt[i] = 0.0;
+#endif
+#if VIRTUAL_WALLS
+        // fixed wall: no rates of its own (see fixWallParticles() for the accelerations added after this kernel)
+        if (matWallType[matId]) {
+            continue;
+        }
 #endif
         // if particle has no interactions continue and set all derivs to zero
         // but not the accels (these are handled in the tree for gravity)
@@ -268,7 +448,7 @@ __global__ void internalForces(int *interactions) {
             }
 
             matIdj = p_rhs.materialId[j];
-            if (EOS_TYPE_IGNORE == matEOS[p_rhs.materialId[j]] || matIdj == EOS_TYPE_IGNORE) {
+            if (matIdj == EOS_TYPE_IGNORE || EOS_TYPE_IGNORE == matEOS[p_rhs.materialId[j]]) {
                 continue;
             }
 
@@ -280,8 +460,15 @@ __global__ void internalForces(int *interactions) {
              * we need to determine the correct velocity, pressure and stress
              * for it
              */
-#if (VARIABLE_SML || INTEGRATE_SML || DEAL_WITH_TOO_MANY_INTERACTIONS)
+            // symmetric in i and j, so that grad W_ij = -grad W_ji also for h_i != h_j (momentum conservation)
             sml = 0.5*(p.h[i] + p.h[j]);
+#if INTEGRATE_SML && !SML_CORRECTION
+# if GHOST_BOUNDARIES
+            // calculateSmlRate() only runs over the real particles, a ghost particle has the rate of its partner
+            jh = (j < numRealParticles) ? j : abs(p.real_partner[j]) - 1;
+# else
+            jh = j;
+# endif
 #endif
             if (boundia) {
                 /* set quantities for boundary particle */
@@ -299,6 +486,18 @@ __global__ void internalForces(int *interactions) {
                     Sj[e] = p.S[j*DIM*DIM+e];
 #endif
             }
+#if VIRTUAL_WALLS
+            // wall particle: velocity extrapolated in wallVelocity(), stress and pressure in wallState()
+            if (matWallType[matIdj]) {
+                vxj = p_rhs.v_wall[j*DIM];
+# if DIM > 1
+                vyj = p_rhs.v_wall[j*DIM+1];
+#  if DIM > 2
+                vzj = p_rhs.v_wall[j*DIM+2];
+#  endif
+# endif
+            }
+#endif
 
             // relative vector
             dr[0] = x - p.x[j];
@@ -328,7 +527,20 @@ __global__ void internalForces(int *interactions) {
 #if AVERAGE_KERNELS
             kernel(&W, dWdx, &dWdr, dr, p.h[i]);
             kernel(&Wj, dWdxj, &dWdrj, dr, p.h[j]);
+# if INTEGRATE_SML && !SML_CORRECTION
+            if (rho_via_kernel_sum) {
+                /* explicit time dependence of the smoothing lengths in the kernel sum (see the comment at the
+                   self-contribution after the neighbour loop): W_ij = (W(r, h_i) + W(r, h_j))/2, hence
+                   d/dt -> (dW/dh(r, h_i) dh_i/dt + dW/dh(r, h_j) dh_j/dt)/2, with the uncorrected kernel */
+                drhodt -= 0.5 * p.m[j] * ((DIM*W + r*dWdr) / p.h[i] * p.dhdt[i]
+                                        + (DIM*Wj + r*dWdrj) / p.h[j] * p.dhdt[jh]);
+            }
+# endif
 # if SHEPARD_CORRECTION
+            // the kernel sum density is not Shepard-corrected (density.cu), keep the uncorrected gradient for its rate
+            for (e = 0; e < DIM; e++) {
+                dWdx_raw[e] = 0.5 * (dWdx[e] + dWdxj[e]);
+            }
             W /= p_rhs.shepard_correction[i];
             Wj /= p_rhs.shepard_correction[j];
             for (e = 0; e < DIM; e++) {
@@ -337,15 +549,23 @@ __global__ void internalForces(int *interactions) {
             }
             dWdr /= p_rhs.shepard_correction[i];
             dWdrj /= p_rhs.shepard_correction[j];
+# endif // SHEPARD_CORRECTION
 
             W = 0.5 * (W + Wj);
             dWdr = 0.5 * (dWdr + dWdrj);
             for (e = 0; e < DIM; e++) {
                 dWdx[e] = 0.5 * (dWdx[e] + dWdxj[e]);
             }
-# endif // SHEPARD_CORRECTION
 #else
             kernel(&W, dWdx, &dWdr, dr, sml);
+# if INTEGRATE_SML && !SML_CORRECTION
+            if (rho_via_kernel_sum) {
+                /* explicit time dependence of the smoothing length in the kernel sum (see the comment at the
+                   self-contribution after the neighbour loop): W_ij = W(r, h_ij), h_ij = (h_i + h_j)/2, hence
+                   d/dt -> dW/dh(r, h_ij) (dh_i/dt + dh_j/dt)/2, with the uncorrected kernel */
+                drhodt -= p.m[j] * (DIM*W + r*dWdr) / sml * 0.5 * (p.dhdt[i] + p.dhdt[jh]);
+            }
+# endif
 # if SHEPARD_CORRECTION
             W /= p_rhs.shepard_correction[i];
             for (e = 0; e < DIM; e++) {
@@ -370,6 +590,38 @@ __global__ void internalForces(int *interactions) {
             vvnablaW += dvz * dWdx[2];
 #endif
 #endif
+            // the rate of the kernel sum density needs the uncorrected value (the kernel sum is not Shepard-corrected,
+            // and vvnablaW may be overwritten by TENSORIAL_CORRECTION_FOR_DRHODT below)
+#if SHEPARD_CORRECTION && AVERAGE_KERNELS
+            vvnablaW_raw = 0.0;
+            for (e = 0; e < DIM; e++) {
+                vvnablaW_raw += dv[e] * dWdx_raw[e];
+            }
+#elif SHEPARD_CORRECTION
+            vvnablaW_raw = vvnablaW * p_rhs.shepard_correction[i];
+#else
+            vvnablaW_raw = vvnablaW;
+#endif
+
+#if TENSORIAL_CORRECTION
+            // Pre-compute corrected gradients for forces (B * grad W)
+            double dWdx_corr_i[DIM];
+            double dWdx_corr_j[DIM];
+            for (d = 0; d < DIM; d++) {
+                dWdx_corr_i[d] = 0.0;
+                dWdx_corr_j[d] = 0.0;
+                for (dd = 0; dd < DIM; dd++) {
+                     dWdx_corr_i[d] += p_rhs.tensorialCorrectionMatrix[i*DIM*DIM + d*DIM + dd] * dWdx[dd];
+                     dWdx_corr_j[d] += p_rhs.tensorialCorrectionMatrix[j*DIM*DIM + d*DIM + dd] * dWdx[dd];
+                }
+            }
+# if TENSORIAL_CORRECTION_FOR_DRHODT
+            vvnablaW = 0.0;
+            for (d = 0; d < DIM; d++) {
+                vvnablaW += dv[d] * dWdx_corr_i[d];
+            }
+# endif // TENSORIAL_CORRECTION_FOR_DRHODT
+#endif // TENSORIAL_CORRECTION
 
 #if TENSORIAL_CORRECTION
             // Pre-compute corrected gradients for forces (B * grad W)
@@ -444,6 +696,8 @@ __global__ void internalForces(int *interactions) {
             // calculate rotation rate and strain rate
             // tensor
             // see Benz (1995) or Libersky (1993)
+            // without TENSORIAL_CORRECTION: Benz & Asphaug (1995), Eq. (18), weight m_j/rho_i
+            // with TENSORIAL_CORRECTION: Randles & Libersky (1996), weight m_j/rho_j (see below)
             // Warning: Benz has typos in his paper....
             // edot_ab = 0.5 * (d_b v_a + d_a v_b)
             // rdot_ab = 0.5 * (d_b v_a - d_a v_b)
@@ -452,8 +706,12 @@ __global__ void internalForces(int *interactions) {
                 tmp = p.m[j];
 
 # if TENSORIAL_CORRECTION
-                // non-averaged: use particle i's own correction matrix only,
-                // consistent with reproducing 1st-order velocity gradients at particle i
+                // non-averaged: use particle i's own correction matrix only.
+                // The weight has to be the same as in the moment matrix in kernel.cu: m_j/rho_j (Randles &
+                // Libersky 1996) or, with TENSORIAL_CORRECTION_CONSERVE_ANGULAR_MOMENTUM, m_j/rho_i (Benz &
+                // Asphaug 1995).
+                // Then the velocity gradient at particle i is exact for linear velocity fields, also for
+                // non-uniform density (unless the matrix was reset to identity).
                 for (e = 0; e < DIM; e++) {
                     for (f = 0; f < DIM; f++) {
                         edot[e][f] += 0.5 * p.m[j]/p.rho[i] *
@@ -517,9 +775,15 @@ __global__ void internalForces(int *interactions) {
                 fj = fabs(p_rhs.divv[j]) / (fabs(p_rhs.divv[j]) + curlj + eps_balsara*p.cs[j]/p.h[j]);
                 mu *= (fi+fj)/2.;
 # endif
-                pij = (beta*mu - alpha*csbar) * mu/rhobar;
 # if INVISCID_SPH
-                pij =  ((2 * mu - csbar) * p.beta[i] * mu) / rhobar;
+                // time-dependent alpha_i of Cullen & Dehnen (2010, see viscosity.cu): alpha_ij = (alpha_i +
+                // alpha_j)/2, beta_ij = alpha_ij beta/alpha, the material alpha is the maximum
+                {
+                    double alphaij = 0.5 * (p.av_alpha[i] + p.av_alpha[j]);
+                    pij = ((alpha > 0.0 ? beta / alpha : 0.0) * mu - csbar) * alphaij * mu / rhobar;
+                }
+# else
+                pij = (beta*mu - alpha*csbar) * mu/rhobar;
 # endif
             }
 #endif // ARTIFICIAL_VISCOSITY
@@ -737,6 +1001,13 @@ __global__ void internalForces(int *interactions) {
 # endif
 
 
+            if (rho_via_kernel_sum) {
+                /* density via kernel sum rho_i = sum_j m_j W_ij (density.cu): use the exact time derivative of
+                   that sum with the uncorrected kernel gradient, so that the distention evolution (p-alpha) is
+                   consistent with the density that enters the EOS. The explicit time dependence of the smoothing
+                   lengths was added right after the kernel evaluation above. */
+                drhodt += p.m[j]*vvnablaW_raw;
+            } else {
 #if SOLID
             // use old version, not Frank Ott's
             //drhodt += p.m[j]*vvnablaW;
@@ -747,20 +1018,31 @@ __global__ void internalForces(int *interactions) {
             drhodt += p.rho[i]/p.rho[j] * p.m[j] * vvnablaW;
 
 #else // HYDRO now
-# if SML_CORRECTION 
-            drhodt += p.m[j]*vvnablaW;
+# if SML_CORRECTION
+                drhodt += p.m[j]*vvnablaW;
+# elif TENSORIAL_CORRECTION && TENSORIAL_CORRECTION_FOR_DRHODT
+                drhodt += p.rho[i]/TC_RHO(i, j) * p.m[j] * vvnablaW;
 # else
-            drhodt += p.rho[i]/p.rho[j] * p.m[j] * vvnablaW;
+                drhodt += p.rho[i]/p.rho[j] * p.m[j] * vvnablaW;
 # endif // SML_CORRECTION
 #endif // SOLID
+#if DENSITY_DIFFUSION
+                // delta-SPH density diffusion between particles of the same material, psi_ij with the renormalised
+                // gradients of densityGradientForDiffusion; dr = x_i - x_j, so (x_j - x_i).grad_i W_ij = -dr.dWdx
+                if (!boundia && matIdj == matId && r > 0.0) {
+                    double psi = 2.0 * (p.rho[j] - p.rho[i]);
+                    double rdW = 0.0;
+                    for (d = 0; d < DIM; d++) {
+                        psi += (p_rhs.drho_grad[i*DIM+d] + p_rhs.drho_grad[j*DIM+d]) * dr[d];
+                        rdW -= dr[d] * dWdx[d];
+                    }
+                    drhodt += DENSITY_DIFFUSION_DELTA * sml * 0.5 * (p.cs[i] + p.cs[j]) * psi * rdW / (r*r)
+                              * p.m[j] / p.rho[j];
+                }
+#endif
+            }
 
-
-#if INTEGRATE_SML
-            // minus since vvnablaW is v_i - v_j \nabla W_ij
-# if !SML_CORRECTION
-            p.dhdt[i] -= 1./DIM * p.h[i] * p.m[j]/p.rho[j] * vvnablaW;
-# endif // SML_CORRECTION
-#endif // INTEGRATE_SML
+            // dh/dt (INTEGRATE_SML without SML_CORRECTION) is computed before this kernel in calculateSmlRate()
 
 #if INTEGRATE_ENERGY
 # if ARTIFICIAL_VISCOSITY
@@ -774,21 +1056,21 @@ __global__ void internalForces(int *interactions) {
 # endif
 
 # if SOLID
-# if 1 // activated pairwise for conservation
+# if 1 // activated pairwise for conservation (sign fixed 2026-10-08: du_i/dt = -1/2 sum_j a_ij . v_ij, dv = v_i - v_j)
 // new implementation cms 2019-05-23
             for (d = 0; d < DIM; d++) {
                 for (dd = 0; dd < DIM; dd++) {
 #  if (SPH_EQU_VERSION == 1)
 #   if TENSORIAL_CORRECTION
-                    dedt += 0.5 * p.m[j] * (p_rhs.sigma[stressIndex(i,d,dd)]/(p.rho[i]*p.rho[i]) * dWdx_corr_i[dd] + p_rhs.sigma[stressIndex(j,d,dd)]/(p.rho[j]*p.rho[j]) * dWdx_corr_j[dd]) * dv[d];
+                    dedt -= 0.5 * p.m[j] * (p_rhs.sigma[stressIndex(i,d,dd)]/(p.rho[i]*p.rho[i]) * dWdx_corr_i[dd] + p_rhs.sigma[stressIndex(j,d,dd)]/(p.rho[j]*p.rho[j]) * dWdx_corr_j[dd]) * dv[d];
 #   else
-                    dedt += 0.5 * p.m[j] * (p_rhs.sigma[stressIndex(i,d,dd)]/(p.rho[i]*p.rho[i]) + p_rhs.sigma[stressIndex(j,d,dd)]/(p.rho[j]*p.rho[j])) * dv[d] * dWdx[dd];
+                    dedt -= 0.5 * p.m[j] * (p_rhs.sigma[stressIndex(i,d,dd)]/(p.rho[i]*p.rho[i]) + p_rhs.sigma[stressIndex(j,d,dd)]/(p.rho[j]*p.rho[j])) * dv[d] * dWdx[dd];
 #   endif
 #  elif (SPH_EQU_VERSION == 2)
 #   if TENSORIAL_CORRECTION
-                    dedt += 0.5 * p.m[j] * (p_rhs.sigma[stressIndex(i,d,dd)] + p_rhs.sigma[stressIndex(j,d,dd)])/(p.rho[i]*p.rho[j]) * dv[d] * 0.5 * (dWdx_corr_i[dd] + dWdx_corr_j[dd]);
+                    dedt -= 0.5 * p.m[j] * (p_rhs.sigma[stressIndex(i,d,dd)] + p_rhs.sigma[stressIndex(j,d,dd)])/(p.rho[i]*p.rho[j]) * dv[d] * 0.5 * (dWdx_corr_i[dd] + dWdx_corr_j[dd]);
 #   else
-                    dedt += 0.5 * p.m[j] * (p_rhs.sigma[stressIndex(i,d,dd)] + p_rhs.sigma[stressIndex(j,d,dd)])/(p.rho[i]*p.rho[j]) * dv[d] * dWdx[dd];
+                    dedt -= 0.5 * p.m[j] * (p_rhs.sigma[stressIndex(i,d,dd)] + p_rhs.sigma[stressIndex(j,d,dd)])/(p.rho[i]*p.rho[j]) * dv[d] * dWdx[dd];
 #   endif
 #endif
 #if DEBUG_MISC
@@ -831,15 +1113,46 @@ __global__ void internalForces(int *interactions) {
         p.az[i] = az;
 #endif
 
+#if INTEGRATE_SML && !SML_CORRECTION
+        if (rho_via_kernel_sum) {
+            /* Explicit time dependence of the smoothing lengths in the kernel sum density. With
+                   rho_i = m_i W(0, h_i) + sum_j m_j W(r_ij, h_ij),   h_ij = (h_i + h_j)/2   (density.cu)
+               the exact time derivative is
+                   drho_i/dt = sum_j m_j (v_i - v_j) . grad_i W_ij                    (pair loop, vvnablaW_raw)
+                             + sum_j m_j dW/dh(r_ij, h_ij) (dh_i/dt + dh_j/dt)/2      (pair loop, after kernel())
+                             + m_i dW/dh(0, h_i) dh_i/dt                             (here)
+               with dW/dh = -(DIM W + r dW/dr)/h for W = h^-DIM f(r/h) at fixed r. For AVERAGE_KERNELS,
+               W_ij = (W(r_ij, h_i) + W(r_ij, h_j))/2 and each half is differentiated with its own h.
+               dh_j/dt of the interaction partners is needed, therefore dh/dt is computed in calculateSmlRate()
+               before this kernel and is complete for all particles here. Shepard and tensorial correction are
+               not applied, since the kernel sum is not corrected either. */
+            double W0, dW0dr, dW0dx[DIM], dx0[DIM];
+            for (d = 0; d < DIM; d++) {
+                dx0[d] = 0.0;
+            }
+            kernel(&W0, dW0dx, &dW0dr, dx0, p.h[i]);
+            drhodt -= p.m[i] * DIM * W0 / p.h[i] * p.dhdt[i];
+        }
+#endif
+
 #if SML_CORRECTION
         p.drhodt[i] = 1 / p.sml_omega[i] * drhodt;
+# if INTEGRATE_SML
+        // h = h(rho) is iterated in density.cu; dh/dt only exists if h is also integrated (as predictor)
         p.dhdt[i] = - p.h[i] / (DIM * p.rho[i]) * p.drhodt[i];
+# endif
 #else
         p.drhodt[i] = drhodt;
 #endif // SML_CORRECTION
 
+#if PALPHA_POROSITY
+        /* density change rate for the distention evolution below; it has to be taken before p.drhodt is
+           set to zero for density_via_kernel_sum, otherwise there is no compaction from drho/dt at all */
+        double drhodt_palpha = p.drhodt[i];
+#endif
+
 #if INTEGRATE_DENSITY
-        // if the density is calculated via kernel sum, we set drhodt to 0 here again
+        // if the density is calculated via kernel sum, we set drhodt to 0 here again (no integration of rho)
         if (matdensity_via_kernel_sum[p_rhs.materialId[i]]) {
             p.drhodt[i] = 0.0;
         }
@@ -904,10 +1217,10 @@ __global__ void internalForces(int *interactions) {
                 p.alpha_jutzi[i] = 1.0;
             } else {
 #if INTEGRATE_ENERGY
-                p.dalphadt[i] = ((p.dedt[i] * p.delpdele[i] + p.alpha_jutzi[i] * p.drhodt[i] * p.delpdelrho[i])
+                p.dalphadt[i] = ((p.dedt[i] * p.delpdele[i] + p.alpha_jutzi[i] * drhodt_palpha * p.delpdelrho[i])
                               * p.dalphadp[i]) / (p.alpha_jutzi[i] + p.dalphadp[i] * (p.p[i] - p.rho[i] * p.delpdelrho[i]));
 #else
-                p.dalphadt[i] = ((p.alpha_jutzi[i] * p.drhodt[i] * p.delpdelrho[i])
+                p.dalphadt[i] = ((p.alpha_jutzi[i] * drhodt_palpha * p.delpdelrho[i])
                               * p.dalphadp[i]) / (p.alpha_jutzi[i] + p.dalphadp[i] * (p.p[i] - p.rho[i] * p.delpdelrho[i]));
 
 #endif
@@ -919,6 +1232,11 @@ __global__ void internalForces(int *interactions) {
                     p.dalphadt[i] = 0.0;
                     p.f[i] = 1.0;
                 }
+#if PALPHA_RETURN_MAPPING
+                /* alpha follows from palphaReturnMapping() in porosity.cu, which also applies the resulting changes
+                   of S and damage_porjutzi; dalphadt is only needed for the decision on f above */
+                p.dalphadt[i] = 0.0;
+#endif
                 // replaced by the lines above to include f=1.0, cms 2026-08-14
                 // if (p.dalphadt[i] > 0.0) {
                     // p.dalphadt[i] = 0.0;
@@ -972,12 +1290,32 @@ __global__ void internalForces(int *interactions) {
 #endif
 
 #if SOLID
+        /* total integrated strain: von Mises equivalent of the deviatoric strain rate,
+           independent of the plasticity model and the material type */
+        {
+            double tr_edot = 0.0;
+            double K2_tot = 0.0;
+
+            for (d = 0; d < DIM; d++)
+                tr_edot += edot[d][d];
+            for (d = 0; d < DIM; d++) {
+                for (e = 0; e < DIM; e++) {
+                    double tmp = edot[d][e];
+
+                    if (d == e)
+                        tmp -= tr_edot / 3.0;
+                    K2_tot += tmp * tmp;
+                }
+            }
+            p.deps_totdt[i] = sqrt(2.0 / 3.0 * K2_tot);
+        }
+
         // now we can find the change of the stress tensor components
         double shear = matShearmodulus[matId];
         double bulk = matBulkmodulus[matId];
         double young = matYoungModulus[matId];
         int f;
-# if SOLID
+# if JC_PLASTICITY
 	    double edotp[DIM][DIM]; // plastic strain rate
 # endif
 # if SIRONO_POROSITY
@@ -996,8 +1334,6 @@ __global__ void internalForces(int *interactions) {
                     p.dSdt[stressIndex(i,d,e)] = 2.0 * shear * edot[d][e];
 # if JC_PLASTICITY
 		            edotp[d][e] = (1 - p.jc_f[i]) * edot[d][e];
-# else // plasticity via other plasticity model
-                    edotp[d][e] = (1 - p_rhs.plastic_f[i]) * edot[d][e];
 # endif
                     // rotation terms
                     for (f = 0; f < DIM; f++) {
@@ -1006,8 +1342,6 @@ __global__ void internalForces(int *interactions) {
                             p.dSdt[stressIndex(i,d,e)] -= 2.0 * shear * edot[f][f] / 3.0;
 # if JC_PLASTICITY
 		            	    edotp[d][e] += (-1./3)*(1-p.jc_f[i])*edot[f][f];
-# else
-                            edotp[d][e] += (-1./3)*(1-p_rhs.plastic_f[i])*edot[f][f];
 # endif
                         }
                         // p.dSdt[stressIndex(i,d,e)] += p.S[stressIndex(i,d,f)] * rdot[e][f];
@@ -1094,20 +1428,6 @@ __global__ void internalForces(int *interactions) {
             }
             if (p.noi[i] < 1)
                 p.dTdt[i] = 0.0;
-# else // some other plasticity model at work
-            /* calculate plastic strain rate tensor from dSdt */
-            double K2 = 0;
-            for (d = 0; d < DIM; d++) {
-                for (e = 0; e < DIM; e++) {
-                    // a measure for the total deviatoric strain rate
-//                    K2 += p.dSdt[stressIndex(i,d,e)]*p.dSdt[stressIndex(i,d,e)];
-                    K2 += edotp[d][e]*edotp[d][e];
-                }
-            }
-            // still to double check factor 2./3 here -> reference from LS-DYNA support page on effective plastic strain
-            p.edotp[i] = sqrt(2./3.*K2);
-            // now consider only the plastic part (with the plasticity factor from this time step and convert to strain
-//            p.edotp[i] = (1-p_rhs.plastic_f[i])/(3*shear)*sqrt(3./2.*K2);
 # endif
 
 # if ARTIFICIAL_VISCOSITY
@@ -1310,7 +1630,7 @@ __global__ void calculatedeviatoricStress(int *interactions)
             // interacting particle id
             interactions_index = (int64_t)i * MAX_NUM_INTERACTIONS + k;
             j = interactions[interactions_index];
-            if (EOS_TYPE_IGNORE == matEOS[p_rhs.materialId[j]] || EOS_TYPE_IGNORE == p_rhs.materialId[j]) {
+            if (EOS_TYPE_IGNORE == p_rhs.materialId[j] || EOS_TYPE_IGNORE == matEOS[p_rhs.materialId[j]]) {
                 continue;
             }
             /* relative vector */
@@ -1328,9 +1648,8 @@ __global__ void calculatedeviatoricStress(int *interactions)
             }
             r = sqrt(r);
 
-#if (VARIABLE_SML || INTEGRATE_SML || DEAL_WITH_TOO_MANY_INTERACTIONS)
+            // symmetric in i and j
             sml = 0.5*(p.h[i] + p.h[j]);
-#endif
 
             // get kernel values for this interaction
 #if AVERAGE_KERNELS
@@ -1345,13 +1664,13 @@ __global__ void calculatedeviatoricStress(int *interactions)
             }
             dWdr /= p_rhs.shepard_correction[i];
             dWdrj /= p_rhs.shepard_correction[j];
+# endif // SHEPARD_CORRECTION
 
             W = 0.5 * (W + Wj);
             dWdr = 0.5 * (dWdr + dWdrj);
             for (e = 0; e < DIM; e++) {
                 dWdx[e] = 0.5 * (dWdx[e] + dWdxj[e]);
             }
-# endif // SHEPARD_CORRECTION
 #else
             kernel(&W, dWdx, &dWdr, dr, sml);
 # if SHEPARD_CORRECTION
@@ -1383,7 +1702,7 @@ __global__ void calculatedeviatoricStress(int *interactions)
             for (e = 0; e < DIM; e++) {
                 for (f = 0; f < DIM; f++) {
                     for (kk = 0; kk < DIM; kk++) {
-                        edot[e][f] += 0.5 * p.m[j]/p.rho[j] *
+                        edot[e][f] += 0.5 * p.m[j]/TC_RHO(i, j) *
                             (p_rhs.tensorialCorrectionMatrix[i*DIM*DIM+f*DIM+kk] *
                               (-dv[e]) * dr[kk] * dWdr/r
                               + p_rhs.tensorialCorrectionMatrix[i*DIM*DIM+e*DIM+kk] *
@@ -1471,3 +1790,396 @@ __global__ void calculatedeviatoricStress(int *interactions)
     } // loop over particles
 }
 #endif // VISCOUS_REGOLITH
+
+#if DENSITY_DIFFUSION
+// det A_i below which the renormalised gradient is not used (A_i = 1 in the bulk, det A_i ~ 1/4 at a plane surface)
+#define DENSITY_DIFFUSION_MIN_DET 0.1
+
+/* renormalised density gradient for the delta-SPH density diffusion (Antuono et al. 2010), over the neighbours of the
+ * same material:
+ *     A_i = sum_j m_j/rho_j grad_i W_ij (x) (x_j - x_i),
+ *     gradrho_i = A_i^-1 sum_j m_j/rho_j (rho_j - rho_i) grad_i W_ij,
+ * exact for linear density fields; zero where det A_i < DENSITY_DIFFUSION_MIN_DET. Same kernel and smoothing length
+ * as in internalForces. */
+__global__ void densityGradientForDiffusion(int *interactions)
+{
+    int64_t interactions_index;
+    int i, inc, j, m, d, e, matId;
+    double dr[DIM], dWdr, W, dWdx[DIM], vj, drho, det;
+    double A[DIM*DIM], g[DIM], grad[DIM];
+#if AVERAGE_KERNELS
+    double Wj, dWdrj, dWdxj[DIM];
+#else
+    double h;
+#endif
+
+    inc = blockDim.x * gridDim.x;
+    for (i = threadIdx.x + blockIdx.x * blockDim.x; i < numParticles; i += inc) {
+        for (d = 0; d < DIM; d++)
+            p_rhs.drho_grad[i*DIM+d] = 0.0;
+        matId = p_rhs.materialId[i];
+        if (matId == BOUNDARY_PARTICLE_ID || matId == EOS_TYPE_IGNORE || matEOS[matId] == EOS_TYPE_IGNORE)
+            continue;
+        for (d = 0; d < DIM; d++) {
+            g[d] = 0.0;
+            for (e = 0; e < DIM; e++)
+                A[d*DIM+e] = 0.0;
+        }
+        for (m = 0; m < p.noi[i]; m++) {
+            interactions_index = (int64_t)i * MAX_NUM_INTERACTIONS + m;
+            j = interactions[interactions_index];
+            if (p_rhs.materialId[j] != matId)
+                continue;
+            dr[0] = p.x[i] - p.x[j];
+#if DIM > 1
+            dr[1] = p.y[i] - p.y[j];
+#if DIM > 2
+            dr[2] = p.z[i] - p.z[j];
+#endif
+#endif
+            W = 0.0;
+            dWdr = 0.0;
+#if AVERAGE_KERNELS
+            kernel(&W, dWdx, &dWdr, dr, p.h[i]);
+            Wj = 0.0;
+            dWdrj = 0.0;
+            kernel(&Wj, dWdxj, &dWdrj, dr, p.h[j]);
+            for (d = 0; d < DIM; d++)
+                dWdx[d] = 0.5 * (dWdx[d] + dWdxj[d]);
+#else
+            h = 0.5 * (p.h[i] + p.h[j]);
+            kernel(&W, dWdx, &dWdr, dr, h);
+#endif
+            vj = p.m[j] / p.rho[j];
+            drho = p.rho[j] - p.rho[i];
+            for (d = 0; d < DIM; d++) {
+                g[d] += vj * drho * dWdx[d];
+                for (e = 0; e < DIM; e++)
+                    A[d*DIM+e] -= vj * dWdx[d] * dr[e];
+            }
+        }
+#if DIM == 1
+        det = A[0];
+        grad[0] = g[0] / det;
+#elif DIM == 2
+        det = A[0]*A[3] - A[1]*A[2];
+        grad[0] = (A[3]*g[0] - A[1]*g[1]) / det;
+        grad[1] = (A[0]*g[1] - A[2]*g[0]) / det;
+#else
+        det = A[0]*(A[4]*A[8] - A[5]*A[7]) - A[1]*(A[3]*A[8] - A[5]*A[6]) + A[2]*(A[3]*A[7] - A[4]*A[6]);
+        grad[0] = ((A[4]*A[8] - A[5]*A[7])*g[0] + (A[2]*A[7] - A[1]*A[8])*g[1] + (A[1]*A[5] - A[2]*A[4])*g[2]) / det;
+        grad[1] = ((A[5]*A[6] - A[3]*A[8])*g[0] + (A[0]*A[8] - A[2]*A[6])*g[1] + (A[2]*A[3] - A[0]*A[5])*g[2]) / det;
+        grad[2] = ((A[3]*A[7] - A[4]*A[6])*g[0] + (A[1]*A[6] - A[0]*A[7])*g[1] + (A[0]*A[4] - A[1]*A[3])*g[2]) / det;
+#endif
+        if (!(det > DENSITY_DIFFUSION_MIN_DET))
+            continue;
+        for (d = 0; d < DIM; d++)
+            p_rhs.drho_grad[i*DIM+d] = grad[d];
+    }
+}
+#endif
+
+
+#if VIRTUAL_WALLS
+/*
+ * Fixed walls of dummy particles (VIRTUAL_WALLS in parameter.h), generalised wall boundary condition of Adami, Hu &
+ * Adams (2012, J. Comput. Phys. 231, 7057): the particles of a material with a wall type (matWallType > 0) do not
+ * move, and in the SPH sums of the other particles they carry the state extrapolated from their non-wall neighbours f
+ * with the Shepard weights W_wf = W(|x_w - x_f|, (h_w + h_f)/2).
+ *
+ * wallVelocity(), before the first loop over neighbours that uses their velocities (CalcDivvandCurlv):
+ *     no-slip:   v_w = -sum_f v_f W_wf / sum_f W_wf (the wall is at rest)
+ *     free-slip: v_w = v~ - 2 (v~.n) n with v~ = sum_f v_f W_wf / sum_f W_wf, only the normal component reflected
+ * into p_rhs.v_wall; the velocity of the wall particle itself stays zero.
+ *
+ * wallState(), after set_stress_tensor() and before internalForces():
+ *     p_w     = sum_f [p_f + rho_f g.(x_w - x_f)] W_wf / sum_f W_wf
+ *     sigma_w = sum_f [sigma_f - rho_f g.(x_w - x_f) I] W_wf / sum_f W_wf
+ * with the gravity g of the wall material (hydrostatic part of the wall pressure, Adami et al. eq. 27), and rho, c_s
+ * (and alpha of INVISCID_SPH, div v and curl v) as Shepard averages. For free-slip, sigma_w is reflected at the wall,
+ * R sigma_w R with R = I - 2 n n, so that the shear stress on the wall vanishes. The deviatoric stress S of a wall
+ * particle is not changed (it enters the sums of the others only for EOS_TYPE_REGOLITH, which a wall cannot have).
+ * The correction matrices (Shepard, tensorial) of the wall particles are set to one: their own neighbourhood is cut
+ * off by the end of the wall. A wall particle without non-wall neighbours keeps its state.
+ *
+ * fixWallParticles(), at the end of the rhs: velocity and all rates of the wall particles zero, also the accelerations
+ * added after internalForces() (self-gravity, point masses, BoundaryConditionsAfterRHS).
+ */
+
+/* non-wall interaction partner whose state is extrapolated to the wall */
+__device__ static int wallSource(int matIdj)
+{
+    return matIdj >= 0 && matEOS[matIdj] != EOS_TYPE_IGNORE && !matWallType[matIdj];
+}
+
+
+__global__ void wallVelocity(int *interactions)
+{
+    int i, j, k, d, matId;
+    int64_t interactions_index;
+    double W, dWdr, dWdx[DIM], dr[DIM], sumW, v[DIM], vn;
+
+    for (i = threadIdx.x + blockIdx.x * blockDim.x; i < numParticles; i += blockDim.x * gridDim.x) {
+        matId = p_rhs.materialId[i];
+        if (matId < 0 || !matWallType[matId])
+            continue;
+#if SHEPARD_CORRECTION
+        p_rhs.shepard_correction[i] = 1.0;
+#endif
+        sumW = 0.0;
+        for (d = 0; d < DIM; d++)
+            v[d] = 0.0;
+        for (k = 0; k < p.noi[i]; k++) {
+            interactions_index = (int64_t)i * MAX_NUM_INTERACTIONS + k;
+            j = interactions[interactions_index];
+            if (!wallSource(p_rhs.materialId[j]))
+                continue;
+            dr[0] = p.x[i] - p.x[j];
+#if DIM > 1
+            dr[1] = p.y[i] - p.y[j];
+# if DIM > 2
+            dr[2] = p.z[i] - p.z[j];
+# endif
+#endif
+            W = 0.0;
+            kernel(&W, dWdx, &dWdr, dr, 0.5 * (p.h[i] + p.h[j]));
+            sumW += W;
+            v[0] += p.vx[j] * W;
+#if DIM > 1
+            v[1] += p.vy[j] * W;
+# if DIM > 2
+            v[2] += p.vz[j] * W;
+# endif
+#endif
+        }
+        if (sumW > 0.0) {
+            for (d = 0; d < DIM; d++)
+                v[d] /= sumW;
+        }
+        if (matWallType[matId] == 2) {
+            vn = 0.0;
+            for (d = 0; d < DIM; d++)
+                vn += v[d] * matWallNormal[matId*DIM+d];
+            for (d = 0; d < DIM; d++)
+                v[d] -= 2.0 * vn * matWallNormal[matId*DIM+d];
+        } else {
+            for (d = 0; d < DIM; d++)
+                v[d] = -v[d];
+        }
+        for (d = 0; d < DIM; d++)
+            p_rhs.v_wall[i*DIM+d] = v[d];
+    }
+}
+
+
+__global__ void wallState(int *interactions)
+{
+    int i, j, k, d, e, matId, matIdj;
+    int64_t interactions_index;
+    double W, dWdr, dWdx[DIM], dr[DIM], sumW, gr, prs, rho, cs;
+#if SOLID
+    double sig[DIM][DIM], sigj, refl[DIM][DIM], tmp[DIM][DIM];
+    int f;
+#endif
+#if INVISCID_SPH
+    double alpha;
+#endif
+#if (NAVIER_STOKES || BALSARA_SWITCH || INVISCID_SPH || INTEGRATE_ENERGY)
+    double divv, curlv[DIM];
+#endif
+
+    for (i = threadIdx.x + blockIdx.x * blockDim.x; i < numParticles; i += blockDim.x * gridDim.x) {
+        matId = p_rhs.materialId[i];
+        if (matId < 0 || !matWallType[matId])
+            continue;
+#if TENSORIAL_CORRECTION
+        for (d = 0; d < DIM; d++) {
+            for (e = 0; e < DIM; e++)
+                p_rhs.tensorialCorrectionMatrix[i*DIM*DIM + d*DIM + e] = (d == e ? 1.0 : 0.0);
+        }
+#endif
+        sumW = 0.0;
+        prs = 0.0;
+        rho = 0.0;
+        cs = 0.0;
+#if SOLID
+        for (d = 0; d < DIM; d++) {
+            for (e = 0; e < DIM; e++)
+                sig[d][e] = 0.0;
+        }
+#endif
+#if INVISCID_SPH
+        alpha = 0.0;
+#endif
+#if (NAVIER_STOKES || BALSARA_SWITCH || INVISCID_SPH || INTEGRATE_ENERGY)
+        divv = 0.0;
+        for (d = 0; d < DIM; d++)
+            curlv[d] = 0.0;
+#endif
+        for (k = 0; k < p.noi[i]; k++) {
+            interactions_index = (int64_t)i * MAX_NUM_INTERACTIONS + k;
+            j = interactions[interactions_index];
+            matIdj = p_rhs.materialId[j];
+            if (!wallSource(matIdj))
+                continue;
+            dr[0] = p.x[i] - p.x[j];
+#if DIM > 1
+            dr[1] = p.y[i] - p.y[j];
+# if DIM > 2
+            dr[2] = p.z[i] - p.z[j];
+# endif
+#endif
+            W = 0.0;
+            kernel(&W, dWdx, &dWdr, dr, 0.5 * (p.h[i] + p.h[j]));
+            /* g.(x_w - x_f) */
+            gr = 0.0;
+            for (d = 0; d < DIM; d++)
+                gr += matWallGravity[matId*DIM+d] * dr[d];
+            sumW += W;
+            prs += (p.p[j] + p.rho[j] * gr) * W;
+            rho += p.rho[j] * W;
+            cs += p.cs[j] * W;
+#if SOLID
+            for (d = 0; d < DIM; d++) {
+                for (e = 0; e < DIM; e++) {
+                    /* the stress tensor of j as internalForces uses it */
+                    if (matEOS[matIdj] == EOS_TYPE_REGOLITH)
+                        sigj = p.S[stressIndex(j, d, e)];
+                    else
+                        sigj = p_rhs.sigma[stressIndex(j, d, e)];
+                    if (d == e)
+                        sigj -= p.rho[j] * gr;
+                    sig[d][e] += sigj * W;
+                }
+            }
+#endif
+#if INVISCID_SPH
+            alpha += p.av_alpha[j] * W;
+#endif
+#if (NAVIER_STOKES || BALSARA_SWITCH || INVISCID_SPH || INTEGRATE_ENERGY)
+            divv += p_rhs.divv[j] * W;
+            for (d = 0; d < DIM; d++)
+                curlv[d] += p_rhs.curlv[j*DIM+d] * W;
+#endif
+        }
+        if (!(sumW > 0.0))
+            continue;
+
+        p.p[i] = prs / sumW;
+        p.rho[i] = rho / sumW;
+        p.cs[i] = cs / sumW;
+#if SOLID
+        for (d = 0; d < DIM; d++) {
+            for (e = 0; e < DIM; e++)
+                sig[d][e] /= sumW;
+        }
+        if (matWallType[matId] == 2) {
+            /* free-slip: R sig R with the reflection R = I - 2 n n */
+            for (d = 0; d < DIM; d++) {
+                for (e = 0; e < DIM; e++)
+                    refl[d][e] = (d == e ? 1.0 : 0.0) - 2.0 * matWallNormal[matId*DIM+d] * matWallNormal[matId*DIM+e];
+            }
+            for (d = 0; d < DIM; d++) {
+                for (e = 0; e < DIM; e++) {
+                    tmp[d][e] = 0.0;
+                    for (f = 0; f < DIM; f++)
+                        tmp[d][e] += sig[d][f] * refl[f][e];
+                }
+            }
+            for (d = 0; d < DIM; d++) {
+                for (e = 0; e < DIM; e++) {
+                    sig[d][e] = 0.0;
+                    for (f = 0; f < DIM; f++)
+                        sig[d][e] += refl[d][f] * tmp[f][e];
+                }
+            }
+        }
+        for (d = 0; d < DIM; d++) {
+            for (e = 0; e < DIM; e++)
+                p_rhs.sigma[stressIndex(i, d, e)] = sig[d][e];
+        }
+#endif
+#if INVISCID_SPH
+        p.av_alpha[i] = alpha / sumW;
+#endif
+#if (NAVIER_STOKES || BALSARA_SWITCH || INVISCID_SPH || INTEGRATE_ENERGY)
+        p_rhs.divv[i] = divv / sumW;
+        for (d = 0; d < DIM; d++)
+            p_rhs.curlv[i*DIM+d] = curlv[d] / sumW;
+#endif
+    }
+}
+
+
+__global__ void fixWallParticles(void)
+{
+    int i, matId;
+#if SOLID
+    int d;
+#endif
+
+    for (i = threadIdx.x + blockIdx.x * blockDim.x; i < numParticles; i += blockDim.x * gridDim.x) {
+        matId = p_rhs.materialId[i];
+        if (matId < 0 || !matWallType[matId])
+            continue;
+        p.vx[i] = 0.0;
+        p.ax[i] = 0.0;
+        p.dxdt[i] = 0.0;
+#if DIM > 1
+        p.vy[i] = 0.0;
+        p.ay[i] = 0.0;
+        p.dydt[i] = 0.0;
+# if DIM > 2
+        p.vz[i] = 0.0;
+        p.az[i] = 0.0;
+        p.dzdt[i] = 0.0;
+# endif
+#endif
+#if XSPH
+        p.xsphvx[i] = 0.0;
+# if DIM > 1
+        p.xsphvy[i] = 0.0;
+#  if DIM > 2
+        p.xsphvz[i] = 0.0;
+#  endif
+# endif
+#endif
+        p.drhodt[i] = 0.0;
+#if INTEGRATE_ENERGY
+        p.dedt[i] = 0.0;
+#endif
+#if INTEGRATE_SML
+        p.dhdt[i] = 0.0;
+#endif
+#if SOLID
+        for (d = 0; d < DIM*DIM; d++)
+            p.dSdt[i*DIM*DIM + d] = 0.0;
+        p.deps_totdt[i] = 0.0;
+        p.edotp[i] = 0.0;
+#endif
+#if FRAGMENTATION
+        p.dddt[i] = 0.0;
+# if PALPHA_POROSITY
+        p.ddamage_porjutzidt[i] = 0.0;
+# endif
+#endif
+#if PALPHA_POROSITY
+        p.dalphadt[i] = 0.0;
+#endif
+#if INVISCID_SPH
+        p.dav_alphadt[i] = 0.0;
+#endif
+#if JC_PLASTICITY
+        p.dTdt[i] = 0.0;
+#endif
+#if EPSALPHA_POROSITY
+        p.dalpha_epspordt[i] = 0.0;
+        p.depsilon_vdt[i] = 0.0;
+#endif
+#if ARTIFICIAL_VISCOSITY
+        /* not set by internalForces() for wall particles, but read by the time step of some integrators */
+        p.muijmax[i] = 0.0;
+#endif
+    }
+}
+#endif // VIRTUAL_WALLS

@@ -55,4 +55,46 @@ enum EquationOfStates {
  */
 __global__ void calculatePressure(void);
 
+/**
+ * @brief Tillotson EOS: pressure and its partial derivatives dp/drho (at const e) and dp/de (at const rho).
+ *
+ * @details Used for EOS_TYPE_TILLOTSON and, with rho being the matrix density, for EOS_TYPE_JUTZI and
+ * EOS_TYPE_EPSILON. The adiabatic sound speed follows from c_s^2 = dp/drho + p/rho^2 * dp/de.
+ */
+__device__ void tillotson_eos(double rho, double e, int matId, double *pressure, double *dpdrho, double *dpde);
+
+/**
+ * @brief True if a particle of an EOS_TYPE_TILLOTSON material is treated as ideal gas (completely vaporized).
+ *
+ * @details Only if polytropic_gamma > 1 is set in material.cfg, for e > 100 E_cv and rho < till_rho_0.
+ */
+__device__ int tillotson_ideal_gas(double rho, double e, int matId);
+
+/**
+ * @brief Crush curve of the p-alpha model: distention alpha_cc(P) of material matId compacted up to bulk pressure P.
+ *
+ * @details Antiderivatives of the dalphadp expressions in calculatePressure() for all crushcurve_styles.
+ * Returns DBL_MAX below the validity range of the experimental crush curves (styles 2 and 4), i.e. no compaction,
+ * and 1.0 for an unknown crushcurve_style, so that the elastic-reloading check never applies there.
+ */
+__device__ double crushcurve_alpha(double pressure, int matId);
+
+/**
+ * @brief Matrix EOS of the p-alpha model: P_s and its derivatives dP_s/drho_s, dP_s/de at rho_s = alpha * rho.
+ *
+ * @details For EOS_TYPE_JUTZI, EOS_TYPE_JUTZI_MURNAGHAN and EOS_TYPE_JUTZI_ANEOS. Stores the ANEOS phase in
+ * *phase_flag (with ANEOS_VAPOR_NO_STRENGTH, unless NULL). Returns 1 for EOS_TYPE_JUTZI_ANEOS with rho <= 0,
+ * otherwise 0. i is the particle index, only used for diagnostic output.
+ */
+__device__ int palpha_matrix_eos(double rho, double alpha, double e, int matId, double *pressure_solid,
+        double *dpdrho_s, double *dpde, int *phase_flag, int i);
+
+/**
+ * @brief Slope dalpha/dP of the crush curve of material matId at the bulk pressure P, 0 in the elastic regime.
+ *
+ * @details Derivative of crushcurve_alpha() for all crushcurve_styles. i is the particle index, only used for
+ * diagnostic output.
+ */
+__device__ double crushcurve_dalphadp(double pressure, int matId, int i);
+
 #endif

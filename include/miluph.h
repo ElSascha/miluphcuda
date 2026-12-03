@@ -159,8 +159,10 @@ struct Particle {
     double *S;  ///< the deviatoric stress tensor
     double *dSdt; ///< the time derivative of the deviatoric stress tensor
     double *local_strain; ///< the local strain of a sph particle as required for the Grady-Kipp fragmentation model
-    double *ep; ///< the total strain of a sph particle
-    double *edotp; ///< and its time derivative
+    double *ep; ///< total equivalent plastic strain of a sph particle
+    double *edotp; ///< and its time derivative (only used by JC_PLASTICITY, 0 otherwise)
+    double *eps_tot; ///< total integrated strain (von Mises equivalent of the deviatoric strain)
+    double *deps_totdt; ///< and its time derivative
     double *plastic_f; ///< the plasticity factor (reduce factor of elastic strain to plastic strain
     double *sigma; ///< the stress tensor, \sigma^{\alpha \beta} = -p\delta^{\alpha \beta} + S^{\alpha \beta}
 #endif
@@ -212,10 +214,9 @@ struct Particle {
     double *muijmax; ///< value to calculate the time step size for the integrator
 #endif
 #if INVISCID_SPH
-    double *beta; ///< \beta from artificial viscosity, Dehnen ansatz for inviscid sph
-    double *beta_old; 
-    double *divv_old;
-    double *dbetadt; ///< time derivative of artificial viscosity \beta, Dehnen ansatz for inviscid sph
+    double *av_alpha; ///< alpha_i of the time-dependent artificial viscosity (Cullen & Dehnen 2010), integrated
+    double *dav_alphadt; ///< time derivative of av_alpha
+    double *av_alpha_loc; ///< local target alpha from the shock indicator of the last rhs (p_device only, via p_rhs)
 #endif
 
 #if PALPHA_POROSITY
@@ -230,6 +231,9 @@ struct Particle {
     double *delpdelrho; ///< the partial derivative of the pressure with respect to the density
     double *delpdele; ///< the partial derivative of the pressure with respect to the specific internal energy
 	double *cs_old; ///< the sound speed after the last successful timestep
+# if PALPHA_RETURN_MAPPING
+    double *alpha_jutzi_hist; ///< alpha after the last accepted step, bound for the return mapping, p_rhs only
+# endif
 #endif
 
 #if SIRONO_POROSITY
@@ -259,12 +263,25 @@ struct Particle {
     double *shepard_correction; ///< the shepard correction factor for zeroth order consistency
 #endif
 
+#if DENSITY_DIFFUSION
+    double *drho_grad; ///< renormalised density gradient (DIM per particle) for the delta-SPH density diffusion
+#endif
+
+#if VIRTUAL_WALLS
+    double *v_wall; ///< velocity of a wall particle seen by its neighbours (DIM per particle), see VIRTUAL_WALLS
+#endif
+
+#if YIELD_SMOOTHED_PRESSURE
+    double *p_yield; ///< kernel average of the pressure (neighbours of the same material), for the yield strength
+#endif
+
 #if TENSORIAL_CORRECTION
     double *tensorialCorrectionMatrix; ///< correction matrix for linear consistency
     double *tensorialCorrectiondWdrr; ///< correction factors for linear consistency
 #endif
 #if SML_CORRECTION
     double *sml_omega; 
+    double *h_snapshot; ///< copy of h before the sml iteration in calculateDensity (only allocated for p_device, use via p_rhs)
 #endif
     double *cs; ///< sound speed of sph particle
     int *noi; ///< number of interaction partners of sph particle
@@ -355,7 +372,8 @@ enum {
     RK2_ADAPTIVE, ////< the default embedded Runge Kutta 2/3 integrator with adaptive time step
     MONAGHAN_PC, ////< predictor corrector integrator with initial half step 
     EULER_PC, ///< predictor corrector integrator with initial full step
-    HEUN_RK4 ///< fancy coupled Heun/RK4 integrator for use with sims with gravitating point masses. The point masses are integrated using the higher order rk4 and the hydro/solid aka sph part is done with standard Heun (aka Euler PC)
+    HEUN_RK4, ///< fancy coupled Heun/RK4 integrator for use with sims with gravitating point masses. The point masses are integrated using the higher order rk4 and the hydro/solid aka sph part is done with standard Heun (aka Euler PC)
+    KDK ///< kick-drift-kick (leapfrog) integrator, conserves angular momentum for torque-free forces
 };
 
 
@@ -369,6 +387,15 @@ extern int *interactions_host;
 extern int *childList_host;
 extern int *childListd;
 extern __constant__ volatile int *childList;
+extern double *nodeSmlMaxd;
+extern __constant__ double *nodeSmlMax;
+#if GRAVITY_QUADRUPOLE
+// number of stored components of the (symmetric, traceless) quadrupole moment of a tree node:
+// xx (DIM 1); xx, xy, yy (DIM 2); xx, xy, xz, yy, yz, zz (DIM 3)
+# define NUM_QUADRUPOLE_COMPONENTS (DIM*(DIM + 1)/2)
+extern double *nodeQuadrupoled;
+extern __constant__ double *nodeQuadrupole;
+#endif
 
 extern int numberOfParticles;
 extern int maxNumberOfParticles;

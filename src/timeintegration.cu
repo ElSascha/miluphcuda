@@ -40,6 +40,7 @@
 #include "float.h"
 #include "extrema.h"
 #include "sinking.h"
+#include "gravity.h"
 #include "config_parameter.h"
 
 
@@ -50,7 +51,6 @@ double L_ini = 0.0;
 __device__ double maxPosAbsError;
 __device__ double maxVelAbsError;
 __device__ int movingparticles = 0;
-__device__ int reset_movingparticles = 1;
 __device__ double dtNewErrorCheck = 0.0;
 #if INTEGRATE_DENSITY
 __device__ double maxDensityAbsError;
@@ -69,6 +69,14 @@ __device__ int errorSmallEnough = FALSE;
 __constant__ int isRelaxationRun = FALSE;
 __constant__ volatile int *childList;
 int *childListd;
+// largest smoothing length of the particles in each inner node of the tree (see calculateNodeSmlMax)
+__constant__ double *nodeSmlMax;
+double *nodeSmlMaxd;
+#if GRAVITY_QUADRUPOLE
+// quadrupole moments of the inner nodes of the tree w.r.t. their centres of mass (see calculateCentersOfMass)
+__constant__ double *nodeQuadrupole;
+double *nodeQuadrupoled;
+#endif
 
 /* time variables */
 void (*integrator)();
@@ -203,13 +211,33 @@ void initIntegration()
     cudaVerify(cudaMemcpyToSymbol(pointmass, &pointmass_device, sizeof(struct Pointmass)));
     cudaVerify(cudaMemcpyToSymbol(pointmass_rhs, &pointmass_device, sizeof(struct Pointmass)));
 
+#if PALPHA_POROSITY && PALPHA_RETURN_MAPPING
+    /* history of the return mapping, the distention of the initial state, committed by the first rhs */
+    cudaVerify(cudaMemcpy(p_device.alpha_jutzi_hist, p_device.alpha_jutzi, memorySizeForParticles,
+                cudaMemcpyDeviceToDevice));
+    palpha_commit_pending = TRUE;
+#endif
+
     cudaVerifyKernel((initializeSoundspeed<<<numberOfMultiprocessors*4, NUM_THREADS_512>>>()));
+#if INVISCID_SPH
+    cudaVerifyKernel((initInviscidSPH<<<numberOfMultiprocessors*4, NUM_THREADS_512>>>()));
+    cudaVerify(cudaDeviceSynchronize());
+#endif
 }
 
 
 //this function is called after every successful integration (not only when ouput is generated)
 void afterIntegrationStep(void)
 {
+#if INVISCID_SPH
+    /* alpha_i rises at once to the local value of the shock indicator */
+    cudaVerifyKernel((inviscidSPHRaiseAlpha<<<numberOfMultiprocessors*4, NUM_THREADS_512>>>()));
+    cudaVerify(cudaDeviceSynchronize());
+#endif
+#if PALPHA_POROSITY && PALPHA_RETURN_MAPPING
+    /* the next rhs evaluates the accepted state and commits its distention as history of the return mapping */
+    palpha_commit_pending = TRUE;
+#endif
 #if PARTICLE_ACCRETION
     cudaVerifyKernel((ParticleSinking<<<numberOfMultiprocessors*4, NUM_THREADS_PRESSURE>>>()));
 #endif
@@ -244,6 +272,12 @@ void endIntegration(void)
 void timeIntegration()
 {
     initIntegration();
+#if GRAVITATING_POINT_MASSES && REMOVAL_LOG
+    init_removal_log();
+#endif
     integrator();
+#if GRAVITATING_POINT_MASSES && REMOVAL_LOG
+    free_removal_log();
+#endif
     endIntegration();
 }

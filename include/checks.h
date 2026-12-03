@@ -29,6 +29,27 @@
 # define PLASTICITY 1
 #endif
 
+// how the Drucker-Prager cone is fitted to the Mohr-Coulomb pyramid (see parameter.h);
+// default (if not set in parameter.h) is the outer cone, which was the only option in earlier versions
+#define DRUCKER_PRAGER_FIT_OUTER 0
+#define DRUCKER_PRAGER_FIT_INNER 1
+#define DRUCKER_PRAGER_FIT_INSCRIBED 2
+#ifndef DRUCKER_PRAGER_FIT
+# define DRUCKER_PRAGER_FIT DRUCKER_PRAGER_FIT_OUTER
+#endif
+#if DRUCKER_PRAGER_FIT != DRUCKER_PRAGER_FIT_OUTER && DRUCKER_PRAGER_FIT != DRUCKER_PRAGER_FIT_INNER && DRUCKER_PRAGER_FIT != DRUCKER_PRAGER_FIT_INSCRIBED
+# error DRUCKER_PRAGER_FIT in parameter.h must be DRUCKER_PRAGER_FIT_OUTER, DRUCKER_PRAGER_FIT_INNER, or DRUCKER_PRAGER_FIT_INSCRIBED.
+#endif
+
+
+// density in the weight m_j/rho of the moment matrix of the tensorial correction and of all velocity
+// gradients at particle i that use the corrected kernel gradient (see parameter.h)
+#if TENSORIAL_CORRECTION_CONSERVE_ANGULAR_MOMENTUM
+# define TC_RHO(i, j) (p.rho[i])
+#else
+# define TC_RHO(i, j) (p.rho[j])
+#endif
+
 
 // basic checks
 #if (!SOLID && !HYDRO) || (SOLID && HYDRO)
@@ -65,12 +86,44 @@
 # error You have chosen COLLINS_PLASTICITY and also COLLINS_PLASTICITY_SIMPLE in parameter.h. Choose either one, not both.
 #endif
 
+#if MURDOCH_ENVELOPE && !COLLINS_PLASTICITY_SIMPLE
+# error MURDOCH_ENVELOPE is implemented only for COLLINS_PLASTICITY_SIMPLE.
+#endif
+
+#if VIRTUAL_WALLS && (GHOST_BOUNDARIES || SML_CORRECTION)
+# error VIRTUAL_WALLS does not work with GHOST_BOUNDARIES or SML_CORRECTION.
+#endif
+
+#if VIRTUAL_WALLS && (NAVIER_STOKES || VISCOUS_REGOLITH || ARTIFICIAL_STRESS)
+# error VIRTUAL_WALLS does not work with NAVIER_STOKES, VISCOUS_REGOLITH or ARTIFICIAL_STRESS.
+#endif
+
+#if DENSITY_DIFFUSION && !INTEGRATE_DENSITY
+# error DENSITY_DIFFUSION acts on the continuity equation and requires INTEGRATE_DENSITY.
+#endif
+
+#if YIELD_SMOOTHED_PRESSURE && !COLLINS_PLASTICITY_SIMPLE
+# error YIELD_SMOOTHED_PRESSURE is implemented only for COLLINS_PLASTICITY_SIMPLE.
+#endif
+
 #if COLLINS_PLASTICITY_SIMPLE && COLLINS_PLASTICITY_INCLUDE_MELT_ENERGY
 # error You have chosen COLLINS_PLASTICITY_SIMPLE and also COLLINS_PLASTICITY_INCLUDE_MELT_ENERGY in parameter.h. This combination is not implemented yet...
 #endif
 
 #if COLLINS_PLASTICITY && DAMAGE_ACTS_ON_S
 # error You chose COLLINS_PLASTICITY and also DAMAGE_ACTS_ON_S in parameter.h. Not a good idea.
+#endif
+
+#if TENSORIAL_CORRECTION_CONSERVE_ANGULAR_MOMENTUM && !TENSORIAL_CORRECTION
+# error TENSORIAL_CORRECTION_CONSERVE_ANGULAR_MOMENTUM requires TENSORIAL_CORRECTION.
+#endif
+
+#if TENSORIAL_CORRECTION_CONSERVE_ANGULAR_MOMENTUM && SPH_EQU_VERSION != 1
+# error TENSORIAL_CORRECTION_CONSERVE_ANGULAR_MOMENTUM works only with SPH_EQU_VERSION 1.
+#endif
+
+#if TENSORIAL_CORRECTION_CONSERVE_ANGULAR_MOMENTUM && SHEPARD_CORRECTION
+# error TENSORIAL_CORRECTION_CONSERVE_ANGULAR_MOMENTUM does not work with SHEPARD_CORRECTION.
 #endif
 
 #if VISCOUS_REGOLITH && !SOLID
@@ -124,6 +177,13 @@
 #endif
 
 
+// With AVERAGE_KERNELS the pair support is max(h_i, h_j) (SML_PAIR_SUPPORT in tree.h): reducing h_i does not
+// remove partners with a larger sml, so nearNeighbourSearch_modify_sml cannot bring the number of interactions
+// below MAX_NUM_INTERACTIONS by reducing h_i.
+#if AVERAGE_KERNELS && DEAL_WITH_TOO_MANY_INTERACTIONS
+# error DEAL_WITH_TOO_MANY_INTERACTIONS does not work with AVERAGE_KERNELS. Set AVERAGE_KERNELS to 0.
+#endif
+
 // checks for variable sml
 #if VARIABLE_SML
 # if FIXED_NOI && INTEGRATE_SML
@@ -150,6 +210,14 @@
 # endif
 #endif
 
+#if REMOVAL_LOG && !GRAVITATING_POINT_MASSES
+# error REMOVAL_LOG needs GRAVITATING_POINT_MASSES.
+#endif
+
+#if REMOVAL_LOG && PARTICLE_ACCRETION
+# error REMOVAL_LOG cannot be combined with PARTICLE_ACCRETION.
+#endif
+
 #if DIM == 1 && PARTICLE_ACCRETION
 # error Particle accretion only if DIM > 1.
 #endif
@@ -164,6 +232,35 @@
 
 #if STRESS_PALPHA_POROSITY && !PALPHA_POROSITY
 # error You set STRESS_PALPHA_POROSITY but not PALPHA_POROSITY in parameter.h.
+#endif
+
+#if PALPHA_RETURN_MAPPING && !PALPHA_POROSITY
+# error You set PALPHA_RETURN_MAPPING but not PALPHA_POROSITY in parameter.h.
+#endif
+
+#if PALPHA_RETURN_MAPPING && !PALPHA_ELASTIC_RELOADING
+# error PALPHA_RETURN_MAPPING requires PALPHA_ELASTIC_RELOADING 1 in parameter.h.
+#endif
+
+#if INVISCID_SPH && !ARTIFICIAL_VISCOSITY
+# error INVISCID_SPH controls the alpha of the artificial viscosity and requires ARTIFICIAL_VISCOSITY.
+#endif
+
+#if INVISCID_SPH && BALSARA_SWITCH
+# error INVISCID_SPH has its own limiter for shear flows, do not combine it with BALSARA_SWITCH.
+#endif
+
+// defaults for parameter.h files from before the parameters of INVISCID_SPH
+#if INVISCID_SPH
+# ifndef INVISCID_SPH_ALPHA_MIN
+#  define INVISCID_SPH_ALPHA_MIN 0.0
+# endif
+# ifndef INVISCID_SPH_DECAY_L
+#  define INVISCID_SPH_DECAY_L 0.05
+# endif
+# ifndef INVISCID_SPH_START_ALPHA_MIN
+#  define INVISCID_SPH_START_ALPHA_MIN 0
+# endif
 #endif
 
 #if (MORE_OUTPUT || MORE_ANEOS_OUTPUT) && !HDF5IO

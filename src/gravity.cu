@@ -30,6 +30,50 @@
 #include "pressure.h"
 
 extern __device__ volatile double radius;
+
+#if GRAVITATING_POINT_MASSES && REMOVAL_LOG
+/* log of SPH particles removed by a gravitating point mass (r < rmin: reason 1, r > rmax: reason 2) */
+struct RemovalRecord {
+    double t;               /* time of the (sub)step in which the particle crossed rmin/rmax */
+    double m;
+    double dx[3];           /* position relative to the point mass */
+    double dv[3];           /* velocity relative to the point mass */
+    int id;                 /* particle index = line in the input file */
+    int material;           /* material ID before removal */
+    int pointmass;
+    int reason;
+};
+extern __device__ double substep_currentTimeD;
+__device__ struct RemovalRecord *removalLogD;
+__device__ unsigned int removalLogCountD;
+static struct RemovalRecord *removalLog_device = NULL;
+static struct RemovalRecord *removalLog_host = NULL;
+
+__device__ void log_removal(int i, int j, int reason)
+{
+    unsigned int k = atomicAdd(&removalLogCountD, 1u);
+    if (k >= REMOVAL_LOG_MAX)
+        return;         /* counted, but not stored; flush_removal_log() reports the loss */
+    struct RemovalRecord *rec = &removalLogD[k];
+    rec->t = substep_currentTimeD;
+    rec->m = p.m[i];
+    rec->dx[0] = p.x[i] - pointmass.x[j];
+    rec->dv[0] = p.vx[i] - pointmass.vx[j];
+    rec->dx[1] = rec->dx[2] = rec->dv[1] = rec->dv[2] = 0.0;
+#if DIM > 1
+    rec->dx[1] = p.y[i] - pointmass.y[j];
+    rec->dv[1] = p.vy[i] - pointmass.vy[j];
+#if DIM > 2
+    rec->dx[2] = p.z[i] - pointmass.z[j];
+    rec->dv[2] = p.vz[i] - pointmass.vz[j];
+#endif
+#endif
+    rec->id = i;
+    rec->material = p_rhs.materialId[i];
+    rec->pointmass = j;
+    rec->reason = reason;
+}
+#endif
 extern __device__ int blockCount;
 
 // add acceleration due to gravity to particle acceleration
@@ -303,12 +347,20 @@ __global__ void gravitation_from_point_masses(int calculate_nbody)
 #endif
 #endif
             } else {
+#if REMOVAL_LOG
+                if (p_rhs.materialId[i] != EOS_TYPE_IGNORE)
+                    log_removal(i, j, 2);
+#endif
                 p_rhs.materialId[i] = EOS_TYPE_IGNORE;
             }
             if (r < pointmass.rmin[j]) {
 #if PARTICLE_ACCRETION
                 p_rhs.materialId[i] = EOS_TYPE_ACCRETED;
 #else
+#if REMOVAL_LOG
+                if (p_rhs.materialId[i] != EOS_TYPE_IGNORE)
+                    log_removal(i, j, 1);
+#endif
                 p_rhs.materialId[i] = EOS_TYPE_IGNORE;
 #endif  // PARTICLE_ACCRETION
             }
@@ -393,13 +445,34 @@ __global__ void selfgravity()
 #endif
 	double sml;
     double thetasq = theta*theta;
+#if GRAVITY_QUADRUPOLE
+    int c;
+    double q[NUM_QUADRUPOLE_COMPONENTS];
+    double qdx, rqr, rinv2, rinv5;
+#if DIM > 1
+    double qdy;
+#if DIM == 3
+    double qdz;
+#endif
+#endif
+#endif
 
+	// squared edge length of the nodes at each depth
 	__shared__ volatile double cellsize[MAXDEPTH];
+#if GRAVITY_OPEN_SOFTENED_NODES
+	// half of the space diagonal of the nodes at each depth
+	__shared__ volatile double cellhalfdiag[MAXDEPTH];
+#endif
 	if (0 == threadIdx.x) {
 		cellsize[0] = 4.0 * radius * radius;
 		for (i = 1; i < MAXDEPTH; i++) {
 			cellsize[i] = cellsize[i - 1] * 0.25;
 		}
+#if GRAVITY_OPEN_SOFTENED_NODES
+		for (i = 0; i < MAXDEPTH; i++) {
+			cellhalfdiag[i] = 0.5 * sqrt(DIM * cellsize[i]);
+		}
+#endif
 	}
 
 	__syncthreads();
@@ -453,7 +526,11 @@ __global__ void selfgravity()
 #endif
 					// if child is leaf or far away
 					//if (child < numParticles || distance * theta > cellsize[depth]) {
-					if (child < numParticles || distance * thetasq > cellsize[depth]) {
+					if (child < numParticles || (distance * thetasq > cellsize[depth]
+#if GRAVITY_OPEN_SOFTENED_NODES
+                            && distance > (sml + cellhalfdiag[depth]) * (sml + cellhalfdiag[depth])
+#endif
+                            )) {
 						distance = sqrt(distance);
                         //distance += 1e10;
 						f = gravConst * p.m[child]; // / (distance*distance*distance);
@@ -465,6 +542,36 @@ __global__ void selfgravity()
 #if DIM == 3
 						az += f*dz;
 #endif
+#endif
+#if GRAVITY_QUADRUPOLE
+                        // quadrupole term of an inner node, a = G/r^5 (5/2 (r.Q.r)/r^2 r - Q.r) with r = (dx, dy, dz)
+                        if (child >= numParticles && distance > sml) {
+                            for (c = 0; c < NUM_QUADRUPOLE_COMPONENTS; c++)
+                                q[c] = nodeQuadrupole[QUADRUPOLE_INDEX(child, c)];
+#if DIM == 1
+                            qdx = q[0]*dx;
+                            rqr = dx*qdx;
+#elif DIM == 2
+                            qdx = q[0]*dx + q[1]*dy;
+                            qdy = q[1]*dx + q[2]*dy;
+                            rqr = dx*qdx + dy*qdy;
+#else
+                            qdx = q[0]*dx + q[1]*dy + q[2]*dz;
+                            qdy = q[1]*dx + q[3]*dy + q[4]*dz;
+                            qdz = q[2]*dx + q[4]*dy + q[5]*dz;
+                            rqr = dx*qdx + dy*qdy + dz*qdz;
+#endif
+                            rinv2 = 1.0 / (distance*distance);
+                            rinv5 = gravConst * rinv2*rinv2 / distance;
+                            f = 2.5 * rqr * rinv2;
+                            ax += rinv5 * (f*dx - qdx);
+#if DIM > 1
+                            ay += rinv5 * (f*dy - qdy);
+#if DIM == 3
+                            az += rinv5 * (f*dz - qdz);
+#endif
+#endif
+                        }
 #endif
 					} else {
 						// put child on stack
@@ -495,5 +602,92 @@ __global__ void selfgravity()
 		p.g_az[i] = az;
 #endif
 #endif
+		/* reference position and leaf size at the time gravity was computed,
+		 * used by measureTreeChange() to decide when gravity has to be recomputed */
+		p_rhs.g_x[i] = px;
+#if DIM > 1
+		p_rhs.g_y[i] = py;
+#if DIM == 3
+		p_rhs.g_z[i] = pz;
+#endif
+#endif
+		f = pow(0.5, p.depth[i]) * radius;
+		p_rhs.g_local_cellsize[i] = f*f;
 	}
 }
+
+
+#if GRAVITATING_POINT_MASSES && REMOVAL_LOG
+#define REMOVAL_LOG_FILE "removed_particles.txt"
+
+/* allocate the log on the device; called once before the time integration */
+void init_removal_log(void)
+{
+    unsigned int zero = 0;
+    FILE *f;
+
+    cudaVerify(cudaMalloc((void **) &removalLog_device, REMOVAL_LOG_MAX * sizeof(struct RemovalRecord)));
+    cudaVerify(cudaMemcpyToSymbol(removalLogD, &removalLog_device, sizeof(struct RemovalRecord *)));
+    cudaVerify(cudaMemcpyToSymbol(removalLogCountD, &zero, sizeof(unsigned int)));
+    removalLog_host = (struct RemovalRecord *) malloc(REMOVAL_LOG_MAX * sizeof(struct RemovalRecord));
+    assert(removalLog_host != NULL);
+    /* append across restarts, header only for a new file */
+    f = fopen(REMOVAL_LOG_FILE, "r");
+    if (f == NULL) {
+        f = fopen(REMOVAL_LOG_FILE, "w");
+        if (f == NULL) {
+            fprintf(stderr, "Error: cannot create %s\n", REMOVAL_LOG_FILE);
+            exit(1);
+        }
+        fprintf(f, "# SPH particles removed by gravitating point masses (REMOVAL_LOG)\n"
+                   "# reason 1: r < rmin (e.g. accreted), reason 2: r > rmax (escaped)\n"
+                   "# id = particle index (line in the input file, starting at 0); material = material ID before removal\n"
+                   "# position and velocity relative to the point mass, SI units of the simulation\n"
+                   "# time id material pointmass reason mass dx dy dz dvx dvy dvz\n");
+    }
+    fclose(f);
+    fprintf(stdout, "REMOVAL_LOG: removed particles are written to %s (max. %d entries between two outputs)\n",
+            REMOVAL_LOG_FILE, REMOVAL_LOG_MAX);
+}
+
+/* append the entries since the last call to the log file; called at every output and at the end */
+void flush_removal_log(void)
+{
+    unsigned int count, zero = 0, n, k;
+    FILE *f;
+
+    if (removalLog_device == NULL)
+        return;
+    cudaVerify(cudaDeviceSynchronize());
+    cudaVerify(cudaMemcpyFromSymbol(&count, removalLogCountD, sizeof(unsigned int)));
+    if (count == 0)
+        return;
+    n = count < REMOVAL_LOG_MAX ? count : REMOVAL_LOG_MAX;
+    cudaVerify(cudaMemcpy(removalLog_host, removalLog_device, n * sizeof(struct RemovalRecord), cudaMemcpyDeviceToHost));
+    cudaVerify(cudaMemcpyToSymbol(removalLogCountD, &zero, sizeof(unsigned int)));
+    f = fopen(REMOVAL_LOG_FILE, "a");
+    if (f == NULL) {
+        fprintf(stderr, "Error: cannot open %s, %u removal log entries lost\n", REMOVAL_LOG_FILE, n);
+        return;
+    }
+    for (k = 0; k < n; k++) {
+        struct RemovalRecord *r = &removalLog_host[k];
+        fprintf(f, "%.10e %d %d %d %d %.8e %.10e %.10e %.10e %.10e %.10e %.10e\n", r->t, r->id, r->material,
+                r->pointmass, r->reason, r->m, r->dx[0], r->dx[1], r->dx[2], r->dv[0], r->dv[1], r->dv[2]);
+    }
+    fclose(f);
+    if (count > n)
+        fprintf(stderr, "WARNING: REMOVAL_LOG_MAX = %d too small, %u removal log entries lost; "
+                        "increase REMOVAL_LOG_MAX or write outputs more often\n", REMOVAL_LOG_MAX, count - n);
+}
+
+void free_removal_log(void)
+{
+    flush_removal_log();
+    if (removalLog_device != NULL)
+        cudaVerify(cudaFree(removalLog_device));
+    free(removalLog_host);
+    removalLog_device = NULL;
+    removalLog_host = NULL;
+}
+#endif

@@ -27,6 +27,8 @@
 #include "timeintegration.h"
 #include "config_parameter.h"
 #include "pressure.h"
+#include "porosity.h"
+#include "gravity.h"
 #include <libconfig.h>
 #include <float.h>
 #include "aneos.h"
@@ -47,7 +49,7 @@ extern double alphamin;
 extern double emin;
 extern double rhomin;
 extern double damagemin;
-extern double betamin;
+extern double av_alphamin;
 extern double alpha_epspormin;
 extern double epsilon_vmin;
 
@@ -64,6 +66,9 @@ File inputFile;
 void loadConfigFromFile(char *configFile)
 {
     config_init(&param.config);
+    /* accept integer literals for float parameters (e.g. n = 4 instead of n = 4.0), which would otherwise be
+     * ignored silently and replaced by the default value; float values for integer parameters are truncated */
+    config_set_auto_convert(&param.config, CONFIG_TRUE);
 
     if (!config_read_file(&param.config, configFile)) {
         fprintf(stderr, "Error reading config file %s.\n", configFile);
@@ -93,7 +98,7 @@ void set_integration_parameters()
         found = TRUE;
     }
 
-    Smin = rhomin = emin = alphamin = betamin = damagemin = alpha_epspormin = epsilon_vmin = 1e99;
+    Smin = rhomin = emin = alphamin = av_alphamin = damagemin = alpha_epspormin = epsilon_vmin = 1e99;
 
     if (found) {
         while (fgets(line, sizeof(line), f)) {
@@ -113,8 +118,8 @@ void set_integration_parameters()
             else if (!strcmp(name, "alphamin")) {
                 alphamin = atof(value);
             }
-            else if (!strcmp(name, "betamin")) {
-                betamin = atof(value);
+            else if (!strcmp(name, "av_alphamin") || !strcmp(name, "betamin")) {   /* betamin: old name */
+                av_alphamin = atof(value);
             }
             else if (!strcmp(name, "damagemin")) {
                 damagemin = atof(value);
@@ -146,7 +151,7 @@ void set_integration_parameters()
         fprintf(stdout, "alphamin:\t\t %e\n", alphamin);
 #endif
 #if INVISCID_SPH
-        fprintf(stdout, "betamin:\t\t %e\n", betamin);
+        fprintf(stdout, "av_alphamin:\t\t %e\n", av_alphamin);
 #endif
 #if EPSALPHA_POROSITY
         fprintf(stdout, "alpha_epspormin:\t\t %e\n", alpha_epspormin);
@@ -885,6 +890,40 @@ void read_particles_from_file(File inputFile)
             }
         }
         free(x);
+
+        /* read accumulated strains; optional, since initial conditions usually do not contain them */
+        for (i = 0; i < my_anop; i++) {
+#  if !JC_PLASTICITY
+            p_host.ep[i] = 0.0;
+#  endif
+            p_host.eps_tot[i] = 0.0;
+        }
+#  if !JC_PLASTICITY
+        if (H5Lexists(file_id, "/total_plastic_strain", H5P_DEFAULT) > 0) {
+            hid_t tps_id = H5Dopen(file_id, "/total_plastic_strain", H5P_DEFAULT);
+
+            x = (double *) malloc(sizeof(double) * my_anop);
+            status = H5Dread(tps_id, H5T_NATIVE_DOUBLE, H5S_ALL, H5S_ALL, H5P_DEFAULT, x);
+            status = H5Dclose(tps_id);
+            for (i = 0; i < my_anop; i++)
+                p_host.ep[i] = x[i];
+            free(x);
+        } else if (param.restart) {
+            fprintf(stderr, "Warning: restart, but no /total_plastic_strain in input file. Starting with ep = 0.\n");
+        }
+#  endif
+        if (H5Lexists(file_id, "/total_integrated_strain", H5P_DEFAULT) > 0) {
+            hid_t tis_id = H5Dopen(file_id, "/total_integrated_strain", H5P_DEFAULT);
+
+            x = (double *) malloc(sizeof(double) * my_anop);
+            status = H5Dread(tis_id, H5T_NATIVE_DOUBLE, H5S_ALL, H5S_ALL, H5P_DEFAULT, x);
+            status = H5Dclose(tis_id);
+            for (i = 0; i < my_anop; i++)
+                p_host.eps_tot[i] = x[i];
+            free(x);
+        } else if (param.restart) {
+            fprintf(stderr, "Warning: restart, but no /total_integrated_strain in input file. Starting with eps_tot = 0.\n");
+        }
 # endif
         H5Fclose(file_id);
 
@@ -1021,6 +1060,11 @@ void read_particles_from_file(File inputFile)
 
     if (!param.hdf5input) {
         for (i = 0; i < numberOfParticles; i++) {
+#if SOLID
+            /* accumulated strains are not part of the ASCII format (ep only with JC_PLASTICITY) */
+            p_host.ep[i] = 0.0;
+            p_host.eps_tot[i] = 0.0;
+#endif
             // read in coordinates
             columns = 0;
             if (!fscanf(inputFile.data, "%s", &iotmp))
@@ -1532,6 +1576,7 @@ void write_particles_to_file(File file) {
 #endif
 #if SOLID
     hid_t ep_id;
+    hid_t eps_tot_id;
     hid_t S_id;
     hid_t dSdt_id;
     hid_t local_strain_id;
@@ -2161,6 +2206,9 @@ void write_particles_to_file(File file) {
             j = p_host.materialId[i];
             if( g_eos_is_aneos[j] == TRUE ) {
                 aneos_i_rho = array_index_host(p_host.rho[i], g_aneos_rho[j], g_aneos_n_rho[j]);
+                /* unclamped index for the phase-flag lookup: it handles rho outside the table itself,
+                   with the clamped index it takes the in-table branch and exits */
+                int aneos_i_rho_raw = aneos_i_rho;
                 if (aneos_i_rho < 0) {
                     aneos_i_rho = (p_host.rho[i] < g_aneos_rho[j][0]) ? 0 : g_aneos_n_rho[j] - 2;
                 }
@@ -2181,14 +2229,14 @@ void write_particles_to_file(File file) {
                     /* e below table minimum: clamp to cold curve */
                     aneos_i_e = 0;
                     //x_aneos_phase_flag[i] = discrete_value_table_lookup_from_matrix(p_host.rho[i], p_host.e[i], g_aneos_phase_flag[j], g_aneos_rho[j], g_aneos_e[j], aneos_i_rho, aneos_i_e, g_aneos_n_rho[j], g_aneos_n_e[j], i);
-                    x_aneos_phase_flag[i] = discrete_value_table_lookup_from_matrix(p_host.rho[i], g_aneos_e[j][0], g_aneos_phase_flag[j], g_aneos_rho[j], g_aneos_e[j], aneos_i_rho, aneos_i_e, g_aneos_n_rho[j], g_aneos_n_e[j], i);
+                    x_aneos_phase_flag[i] = discrete_value_table_lookup_from_matrix(p_host.rho[i], g_aneos_e[j][0], g_aneos_phase_flag[j], g_aneos_rho[j], g_aneos_e[j], aneos_i_rho_raw, aneos_i_e, g_aneos_n_rho[j], g_aneos_n_e[j], i);
 
                 } else {
                     /* normal case: rho and e within table */
                     x_aneos_T[i]       = bilinear_interpolation_from_matrix(p_host.rho[i], p_host.e[i], g_aneos_T[j], g_aneos_rho[j], g_aneos_e[j], aneos_i_rho, aneos_i_e, g_aneos_n_rho[j], g_aneos_n_e[j], i);
                     x_aneos_cs[i]      = bilinear_interpolation_from_matrix(p_host.rho[i], p_host.e[i], g_aneos_cs[j], g_aneos_rho[j], g_aneos_e[j], aneos_i_rho, aneos_i_e, g_aneos_n_rho[j], g_aneos_n_e[j], i);
                     x_aneos_entropy[i] = bilinear_interpolation_from_matrix(p_host.rho[i], p_host.e[i], g_aneos_entropy[j], g_aneos_rho[j], g_aneos_e[j], aneos_i_rho, aneos_i_e, g_aneos_n_rho[j], g_aneos_n_e[j], i);
-                    x_aneos_phase_flag[i] = discrete_value_table_lookup_from_matrix(p_host.rho[i], p_host.e[i], g_aneos_phase_flag[j], g_aneos_rho[j], g_aneos_e[j], aneos_i_rho, aneos_i_e, g_aneos_n_rho[j], g_aneos_n_e[j], i);
+                    x_aneos_phase_flag[i] = discrete_value_table_lookup_from_matrix(p_host.rho[i], p_host.e[i], g_aneos_phase_flag[j], g_aneos_rho[j], g_aneos_e[j], aneos_i_rho_raw, aneos_i_e, g_aneos_n_rho[j], g_aneos_n_e[j], i);
                 }
             }
             else {
@@ -2402,6 +2450,16 @@ void write_particles_to_file(File file) {
 
         status = H5Dwrite(cs_id, H5T_NATIVE_DOUBLE, H5S_ALL, H5S_ALL, H5P_DEFAULT, x);
         status = H5Dclose(cs_id);
+
+#if INVISCID_SPH
+        /* alpha_i of the time-dependent artificial viscosity */
+        cs_id = create_compressed_dataset(file_id, "/av_alpha", H5T_NATIVE_DOUBLE, dataspace_id, dims, 1);
+        for (i = 0; i < numberOfParticles; i++)
+            x[i] = p_host.av_alpha[i];
+
+        status = H5Dwrite(cs_id, H5T_NATIVE_DOUBLE, H5S_ALL, H5S_ALL, H5P_DEFAULT, x);
+        status = H5Dclose(cs_id);
+#endif
 
 #if SIRONO_POROSITY
         /* compressive strength */
@@ -2710,6 +2768,16 @@ void write_particles_to_file(File file) {
 
         status = H5Dwrite(ep_id, H5T_NATIVE_DOUBLE, H5S_ALL, H5S_ALL, H5P_DEFAULT, x);
         status = H5Dclose(ep_id);
+        free(x);
+
+        /* total integrated strain */
+        x = (double *) malloc(sizeof(double) * numberOfParticles);
+        eps_tot_id = create_compressed_dataset(file_id, "/total_integrated_strain", H5T_NATIVE_DOUBLE, dataspace_id, dims, 1);
+        for (i = 0; i < numberOfParticles; i++)
+            x[i] = p_host.eps_tot[i];
+
+        status = H5Dwrite(eps_tot_id, H5T_NATIVE_DOUBLE, H5S_ALL, H5S_ALL, H5P_DEFAULT, x);
+        status = H5Dclose(eps_tot_id);
         free(x);
 #endif
 
@@ -3044,12 +3112,31 @@ void copyToHostAndWriteToFile(int timestep, int lastTimestep)
         assert(0 == rc);
     }
 
+#if GRAVITATING_POINT_MASSES && REMOVAL_LOG
+    flush_removal_log();
+#endif
+
     /* calling additional functions to get correct values at timestep */
 #if DEBUG_MISC
     fprintf(stdout, "calling pressure for i/o\n");
 #endif
     cudaVerify(cudaDeviceSynchronize());
+#if PALPHA_POROSITY && PALPHA_RETURN_MAPPING
+    {
+        /* alpha is kept constant during a step, so the distention of the output state follows from the return
+           mapping, on p_device from which the output is taken (p may point to a copy of the integrator) */
+        struct Particle p_current;
+
+        cudaVerify(cudaMemcpyFromSymbol(&p_current, p, sizeof(struct Particle)));
+        cudaVerify(cudaMemcpyToSymbol(p, &p_device, sizeof(struct Particle)));
+        palpha_return_mapping(FALSE);
+        cudaVerifyKernel((calculatePressure<<<numberOfMultiprocessors * 4, NUM_THREADS_PRESSURE>>>()));
+        cudaVerify(cudaDeviceSynchronize());
+        cudaVerify(cudaMemcpyToSymbol(p, &p_current, sizeof(struct Particle)));
+    }
+#else
 	cudaVerifyKernel((calculatePressure<<<numberOfMultiprocessors * 4, NUM_THREADS_PRESSURE>>>()));
+#endif
 
 
     /* copy particle data back to host */
@@ -3111,6 +3198,9 @@ void copyToHostAndWriteToFile(int timestep, int lastTimestep)
     cudaVerify(cudaMemcpy(p_host.materialId, p_device.materialId, memorySizeForInteractions, cudaMemcpyDeviceToHost));
     cudaVerify(cudaMemcpy(p_host.p, p_device.p, memorySizeForParticles, cudaMemcpyDeviceToHost));
     cudaVerify(cudaMemcpy(p_host.cs, p_device.cs, memorySizeForParticles, cudaMemcpyDeviceToHost));
+#if INVISCID_SPH
+    cudaVerify(cudaMemcpy(p_host.av_alpha, p_device.av_alpha, memorySizeForParticles, cudaMemcpyDeviceToHost));
+#endif
     cudaVerify(cudaMemcpy(p_host.noi, p_device.noi, memorySizeForInteractions, cudaMemcpyDeviceToHost));
     cudaVerify(cudaMemcpy(interactions_host, interactions, memorySizeForInteractions*MAX_NUM_INTERACTIONS, cudaMemcpyDeviceToHost));
     cudaVerify(cudaMemcpy(childList_host, (void * )childListd, memorySizeForChildren, cudaMemcpyDeviceToHost));
@@ -3163,6 +3253,7 @@ void copyToHostAndWriteToFile(int timestep, int lastTimestep)
     cudaVerify(cudaMemcpy(p_host.dSdt, p_device.dSdt, memorySizeForStress, cudaMemcpyDeviceToHost));
     cudaVerify(cudaMemcpy(p_host.local_strain, p_device.local_strain, memorySizeForParticles, cudaMemcpyDeviceToHost));
     cudaVerify(cudaMemcpy(p_host.ep, p_device.ep, memorySizeForParticles, cudaMemcpyDeviceToHost));
+    cudaVerify(cudaMemcpy(p_host.eps_tot, p_device.eps_tot, memorySizeForParticles, cudaMemcpyDeviceToHost));
 #endif
 #if FRAGMENTATION
     cudaVerify(cudaMemcpy(p_host.d, p_device.d, memorySizeForParticles, cudaMemcpyDeviceToHost));

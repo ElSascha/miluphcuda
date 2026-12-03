@@ -56,7 +56,7 @@ v2[:, 0] = -collision_velocity / 2.0
 # =========================
 mass = np.full(npart, m)
 rho = np.full(npart, density)
-material = np.ones(npart, dtype=int)
+material = np.zeros(npart, dtype=int)
 energy = np.zeros(npart) # Internal energy
 smoothing_length = np.full(npart, dx * 2.4) # Bspline Kernel 
 stress = np.zeros((npart, 9))

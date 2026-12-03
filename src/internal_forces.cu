@@ -458,15 +458,11 @@ __global__ void internalForces(int *interactions) {
                 // consistent with reproducing 1st-order velocity gradients at particle i
                 for (int e = 0; e < DIM; e++) {
                     for (int f = 0; f < DIM; f++) {
-                        // tmp enthält bereits das -0.5, daher entfällt das Minus bei dv
                         edot[e][f] += tmp * (dv[e]*dWdx_corr_i[f] + dv[f]*dWdx_corr_i[e]);
                         rdot[e][f] += tmp * (dv[e]*dWdx_corr_i[f] - dv[f]*dWdx_corr_i[e]);
                     }
                 }
 #else // NOT TENSORIAL_CORRECTION
-                // ACHTUNG: Die fehlerhafte Doppel-Zuweisung von tmp wurde hier gelöscht!
-                // tmp wird direkt so verwendet, wie es oben definiert wurde.
-                
                 edot[0][0] += tmp*(dvx*dWdx[0] + dvx*dWdx[0]);
 # if DIM > 1
                 edot[0][1] += tmp*(dvx*dWdx[1] + dvy*dWdx[0]);
@@ -782,15 +778,15 @@ __global__ void internalForces(int *interactions) {
                 for (dd = 0; dd < DIM; dd++) {
 #  if (SPH_EQU_VERSION == 1)
 #   if TENSORIAL_CORRECTION
-                    dedt += 0.5 * p.m[j] * (p_rhs.sigma[stressIndex(i,d,dd)]/(p.rho[i]*p.rho[i]) * dWdx_corr_i[dd] + p_rhs.sigma[stressIndex(j,d,dd)]/(p.rho[j]*p.rho[j]) * dWdx_corr_j[dd]) * dv[d];
+                    dedt -= 0.5 * p.m[j] * (p_rhs.sigma[stressIndex(i,d,dd)]/(p.rho[i]*p.rho[i]) * dWdx_corr_i[dd] + p_rhs.sigma[stressIndex(j,d,dd)]/(p.rho[j]*p.rho[j]) * dWdx_corr_j[dd]) * dv[d];
 #   else
-                    dedt += 0.5 * p.m[j] * (p_rhs.sigma[stressIndex(i,d,dd)]/(p.rho[i]*p.rho[i]) + p_rhs.sigma[stressIndex(j,d,dd)]/(p.rho[j]*p.rho[j])) * dv[d] * dWdx[dd];
+                    dedt -= 0.5 * p.m[j] * (p_rhs.sigma[stressIndex(i,d,dd)]/(p.rho[i]*p.rho[i]) + p_rhs.sigma[stressIndex(j,d,dd)]/(p.rho[j]*p.rho[j])) * dv[d] * dWdx[dd];
 #   endif
 #  elif (SPH_EQU_VERSION == 2)
 #   if TENSORIAL_CORRECTION
-                    dedt += 0.5 * p.m[j] * (p_rhs.sigma[stressIndex(i,d,dd)] * dWdx_corr_i[dd] + p_rhs.sigma[stressIndex(j,d,dd)] * dWdx_corr_j[dd])/(p.rho[i]*p.rho[j]) * dv[d];
+                    dedt -= 0.5 * p.m[j] * (p_rhs.sigma[stressIndex(i,d,dd)] * dWdx_corr_i[dd] + p_rhs.sigma[stressIndex(j,d,dd)] * dWdx_corr_j[dd])/(p.rho[i]*p.rho[j]) * dv[d];
 #   else
-                    dedt += 0.5 * p.m[j] * (p_rhs.sigma[stressIndex(i,d,dd)] + p_rhs.sigma[stressIndex(j,d,dd)])/(p.rho[i]*p.rho[j]) * dv[d] * dWdx[dd];
+                    dedt -= 0.5 * p.m[j] * (p_rhs.sigma[stressIndex(i,d,dd)] + p_rhs.sigma[stressIndex(j,d,dd)])/(p.rho[i]*p.rho[j]) * dv[d] * dWdx[dd];
 #   endif
 #endif
 #if DEBUG_MISC

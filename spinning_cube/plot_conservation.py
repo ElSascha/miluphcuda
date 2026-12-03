@@ -14,7 +14,7 @@ side.
 """
 
 # Load the conserved quantities log file
-log_file = 'conserved_quantities_basalt_corr.log'
+log_file = 'basalt_new_eigen.log'
 if not os.path.exists(log_file):
     raise FileNotFoundError(f'Log file {log_file} not found.')
 column_names = [
@@ -60,7 +60,7 @@ ax2.set_title('Total Energy Conservation', fontsize=27)
 ax2.legend(fontsize=16)
 ax2.grid(True)
 
-output_file = 'energy_angular_momentum_conservation_basalt_corr.png'
+output_file = 'new_eigen.png'
 plt.tight_layout()
 plt.savefig(output_file, dpi=300, bbox_inches='tight')
 print(f'Plot saved to {output_file}')

@@ -36,15 +36,6 @@
 // Ren et al. weighted kgc scheme // EXPERIMENTAL, DO NOT USE or check your results CAREFULLY.... C-A-R-E-F-U-L-L-Y
 #define USE_WEIGHTED_KERNEL_GRADIENT_CORRECTION_SCHEME 0
 
-// Additional safety: even if the moment matrix is formally full-rank, it can be
-// extremely ill-conditioned near free surfaces/contact, producing a huge inverse
-// and injecting unphysical torque. Clamp overly large correction matrices.
-// This is a soft clamp, so that the gradient direction is not destroyed abruptly.
-#define KGC_LMIN_LO     0.01
-#define KGC_LMIN_HI     10.0
-#define KGC_MAX_COND    50.0
-#define KGC_MAX_ENTRY   5.0
-#define KGC_MIN_NEIGH   (2*DIM)
 
 
 
@@ -614,7 +605,7 @@ __global__ void tensorialCorrection(int *interactions)
             kernel(&W, dWdx, &dWdr, dr, p.h[i]);
 #endif
 #if  USE_MASS_WEIGHTED_DIFF
-            double prefactor = p.m[j];
+            double prefactor = p.m[j]/p.rho[i];
 #else
             double prefactor = p.m[j]/p.rho[j];
 #endif // USE_MASS_WEIGHTED_DIFF
@@ -625,94 +616,16 @@ __global__ void tensorialCorrection(int *interactions)
             }
 }// end loop over interaction partners 
 #if USE_OLDSCHOOL_KERNEL_GRADIENT_CORRECTION_SCHEME
-        rv = invert_svd(corrmatrix, matrix, 1e-3);
-  
-
-{
-    double Asym[DIM][DIM];
-    double Vtmp[DIM][DIM];
-    double ev[DIM];
-
-    // Copy and symmetrize moment matrix
-    for (d = 0; d < DIM; d++)
-        for (dd = 0; dd < DIM; dd++)
-            Asym[d][dd] = corrmatrix[d*DIM + dd];
-
-    symmetrizeMatrix(Asym);
-
-    // Eigenvalue analysis of the moment matrix
-    int jacobi_it = calculate_all_eigenvalues(Asym, ev, Vtmp);
-
-    double lmin = 1e300;
-    double lmax = 0.0;
-    bool bad = false;
-
-    for (d = 0; d < DIM; d++) {
-        if (!isfinite(ev[d])) {
-            bad = true;
-            break;
-        }
-
-        lmin = fmin(lmin, ev[d]);
-        lmax = fmax(lmax, ev[d]);
-    }
-
-    // Basic validity
-    if (!(lmax > 0.0) || !isfinite(lmax) ||
-        !isfinite(lmin)) {
-        bad = true;
-    }
-
-    double cond = (lmin > 0.0)
-                ? lmax / lmin
-                : INFINITY;
-
-    // Check inverse for numerical pathologies
-    double max_entry = 0.0;
-
-    for (d = 0; d < DIM*DIM; d++) {
-        if (!isfinite(matrix[d])) {
-            bad = true;
-            break;
-        }
-
-        max_entry = fmax(max_entry, fabs(matrix[d]));
-    }
-
-    // Hard fallback for genuinely invalid configurations
-    if (bad ||
-        k < KGC_MIN_NEIGH ||
-        lmin <= 0.0 ||
-        cond > KGC_MAX_COND ||
-        max_entry > KGC_MAX_ENTRY) {
-
-        for (d = 0; d < DIM*DIM; d++)
-            matrix[d] = (d % (DIM+1) == 0) ? 1.0 : 0.0;
-
-    } else {
-
-        // Smoothly reduce correction when the weakest direction
-        // becomes poorly represented.
-        double w =
-            (lmin - KGC_LMIN_LO) /
-            (KGC_LMIN_HI - KGC_LMIN_LO);
-
-        w = fmin(1.0, fmax(0.0, w));
-
-        for (d = 0; d < DIM*DIM; d++) {
-            double id = (d % (DIM+1) == 0) ? 1.0 : 0.0;
-
-            matrix[d] =
-                w * matrix[d] +
-                (1.0 - w) * id;
-        }
-    }
+        rv = invert_svd(corrmatrix, matrix, 1e-3, 0);
+    if (rv < 0) {
+    // Error: matrix is not invertible, fallback to identity
+    #if DEBUG_DEVEL
+        printf("Warning: tensorial correction matrix for particle %d is not invertible. Setting to identity.\n", i);
+    #endif
 }
-    
-
 #elif USE_WEIGHTED_KERNEL_GRADIENT_CORRECTION_SCHEME // following Ren et al. https://arxiv.org/abs/2304.14865
         // invert the moment matrix (corrmatrix) into matrix
-        rv = invert_svd(corrmatrix, matrix, 1e-8);
+        rv = invert_svd(corrmatrix, matrix, 1e-3);
 
         // compute det of the moment matrix A (before inversion)
         // this is the natural quality measure: det(A) -> 1 in bulk, -> 0 at surface

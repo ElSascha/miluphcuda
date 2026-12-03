@@ -47,9 +47,7 @@ __device__ void copy_matrix(double src[DIM][DIM], double dst[DIM][DIM]);
 __device__ void symmetrizeMatrix(double A[DIM][DIM]);
 __device__ void identity_matrix(double a[DIM][DIM]);
 __device__ void transpose_matrix(double a[DIM][DIM]);
-__device__ int invert_svd_schaefer(double *Atmp, double *A_tmpinv, double threshold);
-
-__device__ int invert_svd(double *m, double *inverted, double threshold_svd);
+__device__ int invert_svd(const double *m, double *inverted, double relative_floor, double *cond_out);
 __device__ int invert_svd_schaefer(double *Atmp, double *A_tmpinv, double threshold);
 
 

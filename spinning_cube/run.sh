@@ -1,11 +1,11 @@
 #!/bin/bash
-#SBATCH --job-name=Basalt_cube
+#SBATCH --job-name=cube_new_eigen
 #SBATCH --partition=gpu
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=8
 #SBATCH --mem=16384
-#SBATCH --gres=gpu:1
+#SBATCH --gres=gpu:a30:1
 #SBATCH --time=4-00:00:00
 #SBATCH --output=%x.out   # Separates Log pro Job-Ausführung
 #SBATCH --error=%x.err    # Separates Error-Log pro Job-Ausführung
@@ -30,5 +30,5 @@ module load lib/hdf5/1.12-gnu-11.4
 
 # run the code
 
-../build/miluphcuda -A -c conserved_quantities_basalt.log -f data_basalt/particles.0000 -g -H -I rk2_adaptive -m materials/material.cfg -n 600 -M 1e-3 -t 0.1
+../build/miluphcuda -A -c basalt_new_eigen.log -f basalt_new_eigen/particles.0000 -g -H -I rk2_adaptive -m materials/material.cfg -n 100 -t 0.1
  #>> output.txt 2> error.txt

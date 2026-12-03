@@ -167,6 +167,21 @@ volatile int f)
 
 
 
+#define EPS_JACOBI 1e-12
+#define MAX_ITER_JACOBI_EIGENVALUES 50
+
+__device__ static void jacobi_rotation_angles(const double diagM[DIM][DIM], int e, int f, double *c, double *s)
+{
+    double thta = (diagM[f][f] - diagM[e][e]) / (2.0 * diagM[e][f]);
+    double t;
+    if (thta < 0.0)
+        t = -1.0 / (fabs(thta) + sqrt(thta * thta + 1.0));
+    else
+        t = 1.0 / (fabs(thta) + sqrt(thta * thta + 1.0));
+    *c = 1.0 / sqrt(t * t + 1.0);
+    *s = t * (*c);
+}
+
 /*
  * computes all eigenvalues and eigenvectors of the _symmetric_ matrix M
  * using the jacobi method and stores them in eigenvals and the eigenvecs as columns
@@ -177,61 +192,48 @@ volatile int f)
 __device__ int calculate_all_eigenvalues(double M[DIM][DIM], double eigenvalues[DIM], double v[DIM][DIM]) {
     int i, j;
     double diagM[DIM][DIM] = {0.0, };
-    double c, s, t, thta;
+    double c, s;
     double A[DIM][DIM];
     double vtmp[DIM][DIM];
-    int e, f;
-    int error;
-    double max = -1e300;
+    int e = 0, f = 0;
+    int error = 0;
+    double max = 0.0;
+    double scale = 0.0;
     int nit = 0;
-    i = j = e = f = 0;
-    c = s = t = thta = 0.0;
-    error = 0;
-
-#define EPS_JACOBI 1e-10
-#define MAX_ITER_JACOBI_EIGENVALUES 10
 
     for (i = 0; i < DIM; i++) {
         for (j = 0; j < DIM; j++) {
             diagM[i][j] = M[i][j];
+            scale = fmax(scale, fabs(M[i][j]));
             v[i][j] = 0.0;
         }
         v[i][i] = 1.0;
     }
+    double tol = EPS_JACOBI * scale;
 
-    do {
-        nit++;
+    while (nit < MAX_ITER_JACOBI_EIGENVALUES) {
         error = max_Matrix(diagM, &e, &f, &max);
-        if (error) {
-            printf("No maximum element found.\n");
+        if (error || !(max > tol)) {
+            break;
         }
-        if (max > 0) {
-            // rotate matrix
-            thta = (diagM[f][f] - diagM[e][e])/(2*diagM[e][f]);
-            if (thta < 0)
-                t = -1./(fabs(thta) + sqrt(thta*thta+1));
-            else
-                t = 1./(fabs(thta) + sqrt(thta*thta+1));
-            // the elements of the rotation matrix
-            c = 1./(sqrt(t*t+1));
-            s = t*c;
-            // do diagM' = A^T diagM A
-            rotate_matrix(diagM, c, s, e, f);
-            identity_matrix(A);
-            A[e][e] = c;
-            A[f][f] = c;
-            A[e][f] = s;
-            A[f][e] = -s;
-            // calculate the eigenvectors
-            multiply_matrix(v, A, vtmp);
-            copy_matrix(vtmp, v);
-        }
-    } while (max > EPS_JACOBI && nit < MAX_ITER_JACOBI_EIGENVALUES);
+        nit++;
+        jacobi_rotation_angles(diagM, e, f, &c, &s);
+        // do diagM' = A^T diagM A
+        rotate_matrix(diagM, c, s, e, f);
+        identity_matrix(A);
+        A[e][e] = c;
+        A[f][f] = c;
+        A[e][f] = s;
+        A[f][e] = -s;
+        // calculate the eigenvectors
+        multiply_matrix(v, A, vtmp);
+        copy_matrix(vtmp, v);
+    }
 
 #if DEBUG_DEVEL
-    if (nit >= MAX_ITER_JACOBI_EIGENVALUES && max > EPS_JACOBI) {
+    if (nit >= MAX_ITER_JACOBI_EIGENVALUES && max > tol) {
         printf("Warning: Jacobi eigenvalue iteration did not converge after %d iterations, "
-               "residual off-diagonal max = %g.\n", nit, max);
+               "residual off-diagonal max = %g (tol = %g).\n", nit, max, tol);
     }
 #endif
 
@@ -251,44 +253,39 @@ __device__ int calculate_all_eigenvalues(double M[DIM][DIM], double eigenvalues[
 __device__ double calculateMaxEigenvalue(double M[DIM][DIM]) {
     int i, j;
     double diagM[DIM][DIM] = {0.0, };
-    double c, s, t, thta;
-    int e, f;
-    int error;
-    double max;
+    double c, s;
+    int e = 0, f = 0;
+    int error = 0;
+    double max = 0.0;
+    double scale = 0.0;
     double max_ev;
     int nit = 0;
-    i = j = e = f = 0;
-    c = s = t = thta = 0.0;
-    max = max_ev = 0;
-    error = 0;
 
-
-#define EPS_JACOBI 1e-10
-
-    for (i = 0; i < DIM; i++)
-        for (j = 0; j < DIM; j++)
+    for (i = 0; i < DIM; i++) {
+        for (j = 0; j < DIM; j++) {
             diagM[i][j] = M[i][j];
+            scale = fmax(scale, fabs(M[i][j]));
+        }
+    }
+    double tol = EPS_JACOBI * scale;
 
-    do {
-        nit++;
+    while (nit < MAX_ITER_JACOBI_EIGENVALUES) {
         error = max_Matrix(diagM, &e, &f, &max);
-        if (error) {
-            printf("No maximum element found.\n");
+        if (error || !(max > tol)) {
+            break;
         }
-        if (max > 0) {
-            // rotate matrix
-            thta = (diagM[f][f] - diagM[e][e])/(2*diagM[e][f]);
-            if (thta < 0)
-                t = -1./(fabs(thta) + sqrt(thta*thta+1));
-            else
-                t = 1./(fabs(thta) + sqrt(thta*thta+1));
-            // the elements of the rotation matrix
-            c = 1./(sqrt(t*t+1));
-            s = t*c;
-            // do diagM' = A^T diagM A
-            rotate_matrix(diagM, c, s, e, f);
-        }
-    } while (max > EPS_JACOBI || nit < 5);
+        nit++;
+        jacobi_rotation_angles(diagM, e, f, &c, &s);
+        // do diagM' = A^T diagM A
+        rotate_matrix(diagM, c, s, e, f);
+    }
+
+#if DEBUG_DEVEL
+    if (nit >= MAX_ITER_JACOBI_EIGENVALUES && max > tol) {
+        printf("Warning: Jacobi max eigenvalue iteration did not converge after %d iterations, "
+               "residual off-diagonal max = %g (tol = %g).\n", nit, max, tol);
+    }
+#endif
 
     max_ev = diagM[0][0];
     for (i = 1; i < DIM; i++) {

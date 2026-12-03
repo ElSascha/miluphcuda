@@ -989,13 +989,18 @@ __global__ void internalForces(int *interactions) {
                 drhodt += p.m[j]*vvnablaW_raw;
             } else {
 #if SOLID
-            // use old version, not Frank Ott's
-            //drhodt += p.m[j]*vvnablaW;
-            // density integration stuff
-            // see Frank Ott's thesis for details
-            //drhodt += p.m[i]*vvnablaW;
-            // Randles and Libersky's version (1996)
-            drhodt += p.rho[i]/TC_RHO(i, j) * p.m[j] * vvnablaW;
+                // use old version, not Frank Ott's
+                //drhodt += p.m[j]*vvnablaW;
+                // density integration stuff
+                // see Frank Ott's thesis for details
+                //drhodt += p.m[i]*vvnablaW;
+                // Randles and Libersky's version (1996)
+# if TENSORIAL_CORRECTION && TENSORIAL_CORRECTION_FOR_DRHODT
+                // corrected velocity divergence: same weight as the moment matrix
+                drhodt += p.rho[i]/TC_RHO(i, j) * p.m[j] * vvnablaW;
+# else
+                drhodt += p.rho[i]/p.rho[j] * p.m[j] * vvnablaW;
+# endif
 
 #else // HYDRO now
 # if SML_CORRECTION

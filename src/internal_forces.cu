@@ -622,26 +622,6 @@ __global__ void internalForces(int *interactions) {
             }
 # endif // TENSORIAL_CORRECTION_FOR_DRHODT
 #endif // TENSORIAL_CORRECTION
-
-#if TENSORIAL_CORRECTION
-            // Pre-compute corrected gradients for forces (B * grad W)
-            double dWdx_corr_i[DIM];
-            double dWdx_corr_j[DIM];
-            for (d = 0; d < DIM; d++) {
-                dWdx_corr_i[d] = 0.0;
-                dWdx_corr_j[d] = 0.0;
-                for (dd = 0; dd < DIM; dd++) {
-                     dWdx_corr_i[d] += p_rhs.tensorialCorrectionMatrix[i*DIM*DIM + d*DIM + dd] * dWdx[dd];
-                     dWdx_corr_j[d] += p_rhs.tensorialCorrectionMatrix[j*DIM*DIM + d*DIM + dd] * dWdx[dd];
-                }
-            }
-# if TENSORIAL_CORRECTION_FOR_DRHODT
-            vvnablaW = 0.0;
-            for (d = 0; d < DIM; d++) {
-                vvnablaW += dv[d] * dWdx_corr_i[d];
-            }
-# endif // TENSORIAL_CORRECTION_FOR_DRHODT
-#endif // TENSORIAL_CORRECTION
  
 
 #if ARTIFICIAL_VISCOSITY || KLEY_VISCOSITY
@@ -714,9 +694,9 @@ __global__ void internalForces(int *interactions) {
                 // non-uniform density (unless the matrix was reset to identity).
                 for (e = 0; e < DIM; e++) {
                     for (f = 0; f < DIM; f++) {
-                        edot[e][f] += 0.5 * p.m[j]/p.rho[i] *
+                        edot[e][f] += 0.5 * p.m[j]/TC_RHO(i,j) *
                             (dWdx_corr_i[f] * (-dv[e]) + dWdx_corr_i[e] * (-dv[f]));
-                        rdot[e][f] += 0.5 * p.m[j]/p.rho[i] *
+                        rdot[e][f] += 0.5 * p.m[j]/TC_RHO(i,j) *
                             (dWdx_corr_i[f] * (-dv[e]) - dWdx_corr_i[e] * (-dv[f]));
                     }
                 }
@@ -1015,7 +995,7 @@ __global__ void internalForces(int *interactions) {
             // see Frank Ott's thesis for details
             //drhodt += p.m[i]*vvnablaW;
             // Randles and Libersky's version (1996)
-            drhodt += p.rho[i]/p.rho[j] * p.m[j] * vvnablaW;
+            drhodt += p.rho[i]/TC_RHO(i, j) * p.m[j] * vvnablaW;
 
 #else // HYDRO now
 # if SML_CORRECTION

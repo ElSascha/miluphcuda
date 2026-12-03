@@ -53,6 +53,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <math.h>
+#include <float.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <libconfig.h>

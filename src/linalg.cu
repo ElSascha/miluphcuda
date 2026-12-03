@@ -25,12 +25,19 @@
 #include "timeintegration.h"
 #include "miluph.h"
 #include "parameter.h"
-#include "linalg.h"
 
 // choose one of the two options for the SVD scheme below
 #define USE_ALL_EIGENVALUES 0
 // do not use all eigenvalues if they differ too much
 #define USE_ONLY_RELIABLE_EIGENVALUES 1
+// Precision for the Jacobi method, 2^-53 is the precision of double
+#define JACOBI_EPS 1.1102230246251565e-16   /* 2^-53 */
+// Jacobi max sweeps
+#define JACOBI_MAX_SWEEPS 50
+// Error codes for matrix inversion
+#define INVERT_ERR_EIGEN (-1)
+// Error code for zero matrix inversion
+#define INVERT_ERR_ZERO  (-2)
 
 __device__ void copy_matrix(double src[DIM][DIM], double dst[DIM][DIM])
 {
@@ -99,7 +106,60 @@ __device__ void identity_matrix(double A[DIM][DIM])
     }
 }
 
+__device__ double det2x2(double a, double b, double c, double d) {
+    return a*d-c*b;
+}
 
+__device__ int invertMatrix(double *m, double *inverted) {
+    double det;
+#if (DIM == 2)
+    double a, b, c, d;
+    a = m[0*DIM+0];
+    b = m[0*DIM+1];
+    c = m[1*DIM+0];
+    d = m[1*DIM+1];
+
+    det = det2x2(a,b,c,d);
+  //  if (det < 1e-8) return -1;
+   // if (det < 1e-10) det = 1e-10;
+    det = 1./det;
+
+    inverted[0*DIM+0] = det*d;
+    inverted[0*DIM+1] = -det*b;
+    inverted[1*DIM+0] = -det*c;
+    inverted[1*DIM+1] = det*a;
+#elif (DIM == 3)
+    det = m[0 * DIM + 0] * (m[1 * DIM + 1] * m[2 * DIM + 2] - m[2 * DIM + 1] * m[1 * DIM + 2])
+        - m[0 * DIM + 1] * (m[1 * DIM + 0] * m[2 * DIM + 2] - m[1 * DIM + 2] * m[2 * DIM + 0])
+        + m[0 * DIM + 2] * (m[1 * DIM + 0] * m[2 * DIM + 1] - m[1 * DIM + 1] * m[2 * DIM + 0]);
+
+    // inverse determinante
+
+    if (det < 1e-8) return -1;
+    det = 1.0 / det;
+
+    inverted[0*DIM+0] = (m[1*DIM+ 1] * m[2*DIM+ 2] - m[2*DIM+ 1] * m[1*DIM+ 2]) * det;
+    inverted[0*DIM+1] = (m[0*DIM+ 2] * m[2*DIM+ 1] - m[0*DIM+ 1] * m[2*DIM+ 2]) * det;
+    inverted[0*DIM+2] = (m[0*DIM+ 1] * m[1*DIM+ 2] - m[0*DIM+ 2] * m[1*DIM+ 1]) * det;
+    inverted[1*DIM+0] = (m[1*DIM+ 2] * m[2*DIM+ 0] - m[1*DIM+ 0] * m[2*DIM+ 2]) * det;
+    inverted[1*DIM+1] = (m[0*DIM+ 0] * m[2*DIM+ 2] - m[0*DIM+ 2] * m[2*DIM+ 0]) * det;
+    inverted[1*DIM+2] = (m[1*DIM+ 0] * m[0*DIM+ 2] - m[0*DIM+ 0] * m[1*DIM+ 2]) * det;
+    inverted[2*DIM+0] = (m[1*DIM+ 0] * m[2*DIM+ 1] - m[2*DIM+ 0] * m[1*DIM+ 1]) * det;
+    inverted[2*DIM+1] = (m[2*DIM+ 0] * m[0*DIM+ 1] - m[0*DIM+ 0] * m[2*DIM+ 1]) * det;
+    inverted[2*DIM+2] = (m[0*DIM+ 0] * m[1*DIM+ 1] - m[1*DIM+ 0] * m[0*DIM+ 1]) * det;
+#endif
+
+    return 1;
+}
+
+__device__ void symmetrizeMatrix(double A[DIM][DIM]) {
+    for (int i = 0; i < DIM; ++i)
+        for (int j = i + 1; j < DIM; ++j) {
+            double s = 0.5 * (A[i][j] + A[j][i]);
+            A[i][j] = s;
+            A[j][i] = s;
+        }
+}
 
 
 
@@ -166,81 +226,125 @@ volatile int f)
 }
 
 
-
 /*
- * computes all eigenvalues and eigenvectors of the _symmetric_ matrix M
- * using the jacobi method and stores them in eigenvals and the eigenvecs as columns
- * in the transformation matrix v
- *
- * returns the number of iterations
+ * Cyclic Jacobi method for computing all eigenvalues and eigenvectors of a symmetric matrix.
+ * The matrix is modified in place, and the eigenvalues and eigenvectors are returned.
+ * Returns the number of sweeps performed, or -1 if the method did not converge.   
+ * 
  */
-__device__ int calculate_all_eigenvalues(double M[DIM][DIM], double eigenvalues[DIM], double v[DIM][DIM]) {
-    int i, j;
-    double diagM[DIM][DIM] = {0.0, };
-    double c, s, t, thta;
-    double A[DIM][DIM];
-    double vtmp[DIM][DIM];
-    int e, f;
-    int error;
-    double max = -1e300;
-    int nit = 0;
-    i = j = e = f = 0;
-    c = s = t = thta = 0.0;
-    error = 0;
 
-#define EPS_JACOBI 1e-10
-#define MAX_ITER_JACOBI_EIGENVALUES 100
+__device__ inline int calculate_all_eigenvalues(const double M[DIM][DIM],
+                                                double eigenvalues[DIM],
+                                                double v[DIM][DIM])
+{
+    double a[DIM][DIM];
+    int i, j, k, e, f, sweep;
 
+    /* Load, symmetrize, eigenvectors = identity, absolute maximum */
+    double amax = 0.0;
     for (i = 0; i < DIM; i++) {
         for (j = 0; j < DIM; j++) {
-            diagM[i][j] = M[i][j];
-            v[i][j] = 0.0;
+            a[i][j] = 0.5 * (M[i][j] + M[j][i]);
+            v[i][j] = (i == j) ? 1.0 : 0.0;
+            amax = fmax(amax, fabs(a[i][j]));
         }
-        v[i][i] = 1.0;
     }
 
-    do {
-        nit++;
-        error = max_Matrix(diagM, &e, &f, &max);
-        if (error) {
-            printf("No maximum element found.\n");
-        }
-        if (max > 0) {
-            // rotate matrix
-            thta = (diagM[f][f] - diagM[e][e])/(2*diagM[e][f]);
-            if (thta < 0)
-                t = -1./(fabs(thta) + sqrt(thta*thta+1));
-            else
-                t = 1./(fabs(thta) + sqrt(thta*thta+1));
-            // the elements of the rotation matrix
-            c = 1./(sqrt(t*t+1));
-            s = t*c;
-            // do diagM' = A^T diagM A
-            rotate_matrix(diagM, c, s, e, f);
-            identity_matrix(A);
-            A[e][e] = c;
-            A[f][f] = c;
-            A[e][f] = s;
-            A[f][e] = -s;
-            // calculate the eigenvectors
-            multiply_matrix(v, A, vtmp);
-            copy_matrix(vtmp, v);
-        }
-    } while (max > EPS_JACOBI && nit < MAX_ITER_JACOBI_EIGENVALUES);
-
-#if DEBUG_DEVEL
-    if (nit >= MAX_ITER_JACOBI_EIGENVALUES && max > EPS_JACOBI) {
-        printf("Warning: Jacobi eigenvalue iteration did not converge after %d iterations, residual off-diagonal max = %g.\n", nit, max);
+    if (!isfinite(amax)) {
+        for (i = 0; i < DIM; i++) eigenvalues[i] = 0.0;
+        return -1;
     }
-#endif
-
-    for (i = 0; i < DIM; i++) {
-        eigenvalues[i] = diagM[i][i];
+    if (amax == 0.0) {
+        for (i = 0; i < DIM; i++) eigenvalues[i] = 0.0;
+        return 0;
     }
-    return nit;
+
+    /* exact scaling to max|a| in [0.5, 1) */
+    int expo;
+    frexp(amax, &expo);
+    for (i = 0; i < DIM; i++)
+        for (j = 0; j < DIM; j++)
+            a[i][j] = ldexp(a[i][j], -expo);
+
+    int converged = 0;
+    for (sweep = 0; sweep < JACOBI_MAX_SWEEPS; sweep++) {
+        int rotated = 0;
+
+        for (e = 0; e < DIM - 1; e++) {
+            for (f = e + 1; f < DIM; f++) {
+                const double aef = a[e][f];
+                const double aee = a[e][e];
+                const double aff = a[f][f];
+
+                if (fabs(aef) <= JACOBI_EPS * sqrt(fabs(aee) * fabs(aff)) ||
+                    fabs(aef) <= DBL_MIN)
+                {
+                    a[e][f] = a[f][e] = 0.0;
+                    continue;
+                }
+                rotated = 1;
+
+                const double theta = (aff - aee) / (2.0 * aef);
+                double t;
+                if (fabs(theta) > 1e150)
+                    t = 0.5 / theta;
+                else
+                    t = copysign(1.0, theta) / (fabs(theta) + sqrt(theta * theta + 1.0));
+                const double c   = 1.0 / sqrt(t * t + 1.0);
+                const double s   = t * c;
+                const double tau = s / (1.0 + c);
+
+                a[e][e] = aee - t * aef;
+                a[f][f] = aff + t * aef;
+                a[e][f] = a[f][e] = 0.0;
+
+                for (k = 0; k < DIM; k++) {
+                    if (k == e || k == f) continue;
+                    const double ake = a[k][e];
+                    const double akf = a[k][f];
+                    const double nke = ake - s * (akf + tau * ake);
+                    const double nkf = akf + s * (ake - tau * akf);
+                    a[k][e] = a[e][k] = nke;
+                    a[k][f] = a[f][k] = nkf;
+                }
+
+                for (k = 0; k < DIM; k++) {
+                    const double vke = v[k][e];
+                    const double vkf = v[k][f];
+                    v[k][e] = vke - s * (vkf + tau * vke);
+                    v[k][f] = vkf + s * (vke - tau * vkf);
+                }
+            }
+        }
+
+        if (!rotated) { converged = 1; break; }
+    }
+
+    /* Backscaling (exact) */
+    for (i = 0; i < DIM; i++)
+        eigenvalues[i] = ldexp(a[i][i], expo);
+
+    if (!converged) return -1;
+
+    /* sort in ascending order (Selection Sort, DIM small) */
+    for (i = 0; i < DIM - 1; i++) {
+        int m = i;
+        for (j = i + 1; j < DIM; j++)
+            if (eigenvalues[j] < eigenvalues[m]) m = j;
+        if (m != i) {
+            const double tmp = eigenvalues[i];
+            eigenvalues[i] = eigenvalues[m];
+            eigenvalues[m] = tmp;
+            for (k = 0; k < DIM; k++) {
+                const double tv = v[k][i];
+                v[k][i] = v[k][m];
+                v[k][m] = tv;
+            }
+        }
+    }
+
+    return sweep;
 }
-
-
 
 /*
  * computes the eigenvalues of the _symmetric_ matrix M
@@ -298,162 +402,103 @@ __device__ double calculateMaxEigenvalue(double M[DIM][DIM]) {
     return max_ev;
 }
 
-__device__ double det2x2(double a, double b, double c, double d) {
-    return a*d-c*b;
+/*
+ * Regularized inversion of a symmetric matrix using the SVD.
+* The matrix is decomposed into its eigenvalues and eigenvectors, and the inverse is computed
+ *
+ *     A^-1 ~ V diag(1 / max(lambda_k, floor)) V^T,   floor = relative_floor * max|lambda|
+ *
+ * Output:
+ *         inverted: the inverted matrix
+ *         cond_out: the condition number of the matrix (optional)
+ * Returns: the number of regularized modes (eigenvalues below the floor)
+ */
+
+
+// The function below is used to write an identity matrix to the output in case of errors during inversion.
+__device__ inline void invert_write_identity(double *out)
+{
+    for (int i = 0; i < DIM; i++)
+        for (int j = 0; j < DIM; j++)
+            out[i * DIM + j] = (i == j) ? 1.0 : 0.0;
 }
 
-__device__ int invertMatrix(double *m, double *inverted) {
-    double det;
-#if (DIM == 2)
-    double a, b, c, d;
-    a = m[0*DIM+0];
-    b = m[0*DIM+1];
-    c = m[1*DIM+0];
-    d = m[1*DIM+1];
+__device__  int invert_svd(const double *m, double *inverted,
+                                 double relative_floor, double *cond_out)
+{
+    /* Read a matrix stored row by row directly as DIM x DIM; no copy required:
+       calculate_all_eigenvalues symmetrises and copies it internally.  */
+    const double (*A)[DIM] = (const double (*)[DIM])m;
 
-    det = det2x2(a,b,c,d);
-  //  if (det < 1e-8) return -1;
-   // if (det < 1e-10) det = 1e-10;
-    det = 1./det;
-
-    inverted[0*DIM+0] = det*d;
-    inverted[0*DIM+1] = -det*b;
-    inverted[1*DIM+0] = -det*c;
-    inverted[1*DIM+1] = det*a;
-#elif (DIM == 3)
-    det = m[0 * DIM + 0] * (m[1 * DIM + 1] * m[2 * DIM + 2] - m[2 * DIM + 1] * m[1 * DIM + 2])
-        - m[0 * DIM + 1] * (m[1 * DIM + 0] * m[2 * DIM + 2] - m[1 * DIM + 2] * m[2 * DIM + 0])
-        + m[0 * DIM + 2] * (m[1 * DIM + 0] * m[2 * DIM + 1] - m[1 * DIM + 1] * m[2 * DIM + 0]);
-
-    // inverse determinante
-
-    if (det < 1e-8) return -1;
-    det = 1.0 / det;
-
-    inverted[0*DIM+0] = (m[1*DIM+ 1] * m[2*DIM+ 2] - m[2*DIM+ 1] * m[1*DIM+ 2]) * det;
-    inverted[0*DIM+1] = (m[0*DIM+ 2] * m[2*DIM+ 1] - m[0*DIM+ 1] * m[2*DIM+ 2]) * det;
-    inverted[0*DIM+2] = (m[0*DIM+ 1] * m[1*DIM+ 2] - m[0*DIM+ 2] * m[1*DIM+ 1]) * det;
-    inverted[1*DIM+0] = (m[1*DIM+ 2] * m[2*DIM+ 0] - m[1*DIM+ 0] * m[2*DIM+ 2]) * det;
-    inverted[1*DIM+1] = (m[0*DIM+ 0] * m[2*DIM+ 2] - m[0*DIM+ 2] * m[2*DIM+ 0]) * det;
-    inverted[1*DIM+2] = (m[1*DIM+ 0] * m[0*DIM+ 2] - m[0*DIM+ 0] * m[1*DIM+ 2]) * det;
-    inverted[2*DIM+0] = (m[1*DIM+ 0] * m[2*DIM+ 1] - m[2*DIM+ 0] * m[1*DIM+ 1]) * det;
-    inverted[2*DIM+1] = (m[2*DIM+ 0] * m[0*DIM+ 1] - m[0*DIM+ 0] * m[2*DIM+ 1]) * det;
-    inverted[2*DIM+2] = (m[0*DIM+ 0] * m[1*DIM+ 1] - m[1*DIM+ 0] * m[0*DIM+ 1]) * det;
-#endif
-
-    return 1;
-}
-
-__device__ void symmetrizeMatrix(double A[DIM][DIM]) {
-    for (int i = 0; i < DIM; ++i)
-        for (int j = i + 1; j < DIM; ++j) {
-            double s = 0.5 * (A[i][j] + A[j][i]);
-            A[i][j] = s;
-            A[j][i] = s;
-        }
-}
-
-__device__ int invert_svd(double *m, double *inverted, double threshold_svd) {
-    // SVD based matrix inversion for symmetric matrices by Sascha Eckstein
-    int i, j, k;
-    double A[DIM][DIM];
     double V[DIM][DIM];
-    double eigenvalues[DIM];
-    double P[DIM][DIM];
+    double ev[DIM];
+    int i, j, k;
 
-    // Load matrix into local memory
-    for (i = 0; i < DIM; i++) {
-        for (j = 0; j < DIM; j++) {
-            A[i][j] = m[i * DIM + j];
-        }
+    if (cond_out) *cond_out = INFINITY;
+
+    if (calculate_all_eigenvalues(A, ev, V) < 0) {
+        invert_write_identity(inverted);
+        return INVERT_ERR_EIGEN;
     }
 
-    // Since m (and thus A) is symmetric for SPH tensor corrections,
-    // we can compute Eigenvalues and Eigenvectors directly on A.
-    // This avoids limiting precision by computing A^T * A.
-    calculate_all_eigenvalues(A, eigenvalues, V);
+    /* eigenvalues are sorted in ascending order */
+    const double lambda_max = fmax(fabs(ev[0]), fabs(ev[DIM - 1]));
 
-    // Compute Pseudo-Inverse: M^+ = V * Sigma^-1 * V^T
-    // For a symmetric matrix, SVD singular values are abs(eigenvalues).
-    // The pseudo-inverse eigenvalues are 1/eigenvalue.
-
-    for (i = 0; i < DIM; i++) {
-        for (j = 0; j < DIM; j++) {
-            P[i][j] = 0.0;
-        }
+    if (!isfinite(lambda_max)) {
+        invert_write_identity(inverted);
+        return INVERT_ERR_EIGEN;
+    }
+    if (!(lambda_max > 0.0)) {
+        invert_write_identity(inverted);
+        return INVERT_ERR_ZERO;
     }
 
-    int used_eigenvalues = 0;
+    if (cond_out && ev[0] > 0.0) *cond_out = lambda_max / ev[0];
 
-#if USE_ALL_EIGENVALUES
-    for (k = 0; k < DIM; k++) {
-        double ev = eigenvalues[k];
-        // Threshold check on absolute value of eigenvalue (singular value)
-        if (fabs(ev) > threshold_svd) {
-            used_eigenvalues++;
-            double inv_ev = 1.0 / ev;
-            for (i = 0; i < DIM; i++) {
-                for (j = 0; j < DIM; j++) {
-                    P[i][j] += inv_ev * V[i][k] * V[j][k];
-                }
-            }
-        }
-    }
-#elif USE_ONLY_RELIABLE_EIGENVALUES
-    double sigma_max = 0.0;
-    for (k = 0; k < DIM; k++)
-        sigma_max = fmax(sigma_max, fabs(eigenvalues[k]));
+    /* the eigensolver gives accuracy of order DIM*eps*lambda_max */
+    const double min_floor = (double)DIM * DBL_EPSILON;
+    const double rf = (relative_floor > min_floor) ? relative_floor : min_floor;
+    const double lambda_floor = rf * lambda_max;
 
-    // Define relative thresholds for eigenvalue reliability
-    // Eigenvalues below rel_low * sigma_max are considered unreliable and ignored.
-    // Eigenvalues above rel_high * sigma_max are considered reliable and fully used.
-    // Eigenvalues in between are blended linearly.
-    // This approach allows for a smooth transition between ignoring and fully using eigenvalues based on their relative magnitude.
-    // The choice of rel_low and rel_high can be tuned based on the specific application and the expected range of eigenvalues.
-    const double rel_low  = 1e-3;
-    const double rel_high = 1e-1;
+    /* lower triangular matrix directly accumulate into the output (P is symmetric) */
+    for (i = 0; i < DIM; i++)
+        for (j = 0; j <= i; j++)
+            inverted[i * DIM + j] = 0.0;
+
+    int regularized_modes = 0;
 
     for (k = 0; k < DIM; k++) {
-        double ev = eigenvalues[k];
-        double rel = (sigma_max > 0.0) ? fabs(ev) / sigma_max : 0.0;
-
-        double w;
-        if (rel <= rel_low) {
-            w = 0.0;
-        } else if (rel >= rel_high) {
-            w = 1.0;
-        } else {
-            w = (rel - rel_low) / (rel_high - rel_low);
+        double lambda = ev[k];
+        if (lambda < lambda_floor) {          /* catches small negative eigenvalues */
+            lambda = lambda_floor;
+            regularized_modes++;
         }
-        if (w > 0.0) used_eigenvalues++;
+        const double inv_lambda = 1.0 / lambda;
 
-        double inv_ev_full = (fabs(ev) > 0.0) ? 1.0/ev : 0.0;
-        double inv_ev_blended = w * inv_ev_full + (1.0 - w) * 1.0;
-
-        for (i = 0; i < DIM; i++)
-            for (j = 0; j < DIM; j++)
-                P[i][j] += inv_ev_blended * V[i][k] * V[j][k];
-    }
-#else
-#error choose between USE_ALL_EIGENVALUES or USE_ONLY_RELIABLE_EIGENVALUES in linalg.cu
-#endif
-
-    // Store result
-    // For symmetric matrices, the result P is already the inverse.
-    for (i = 0; i < DIM; i++) {
-        for (j = 0; j < DIM; j++) {
-            inverted[i * DIM + j] = P[i][j];
+        for (i = 0; i < DIM; i++) {
+            const double w = inv_lambda * V[i][k];
+            for (j = 0; j <= i; j++)
+                inverted[i * DIM + j] += w * V[j][k];
         }
     }
-    return used_eigenvalues;
+
+    /* Mirror -> make the matrix symmetric */
+    for (i = 0; i < DIM; i++)
+        for (j = 0; j < i; j++)
+            inverted[j * DIM + i] = inverted[i * DIM + j];
+
+    return regularized_modes;
 }
 
+
+
+/*
 // cms invert matrix using SVD, tests by Sascha show better stability
 // 2025-12-19
 #define EPSILON_SVD 1e-10
 #define MAX_ITER 100
-
 // Matrix operations
+
 __device__ void mat_multiply(double A[DIM][DIM], double B[DIM][DIM], double C[DIM][DIM]) {
     for (int i = 0; i < DIM; i++)
         for (int j = 0; j < DIM; j++) {
@@ -627,7 +672,10 @@ __device__ void print_mat(const char* name, double M[DIM][DIM])
     printf("\n");
 }
 
-/*
+
+
+    // Example usage
+    double L[DIM][DIM] = {{1.0, 2.0, 3.0}, {4.0, 5.0, 6.0}, {7.0, 8.0, 9.0}};
     double L_inv[DIM][DIM];
     double threshold = 1e-10;  // adjust based on condition number
 
@@ -641,4 +689,5 @@ __device__ void print_mat(const char* name, double M[DIM][DIM])
     mat_multiply(L, L_inv, check);
     print_mat("L * L^(-1) (should be identity)", check);
 
-*/
+    */
+

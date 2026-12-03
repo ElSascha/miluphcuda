@@ -437,62 +437,62 @@ __global__ void internalForces(int *interactions) {
 #if SOLID
             // do calculation of edot and rdot only for real particle interaction partners and not
             // for boundary particle interaction partners
-
             // we do not need this for VISCOUS_REGOLITH particles since they have
             // a given deviatoric stress which is not integrated
 
-            // calculate rotation rate and strain rate
-            // tensor
+            // calculate rotation rate and strain rate tensor
             // see Benz (1995) or Libersky (1993)
-            // Warning: Benz has typos in his paper....
             // edot_ab = 0.5 * (d_b v_a + d_a v_b)
             // rdot_ab = 0.5 * (d_b v_a - d_a v_b)
-                        if (EOS_TYPE_VISCOUS_REGOLITH != matEOS[matId]) {
-                //printf("%d\n", boundia);
-                tmp = p.m[j];
+            if (EOS_TYPE_VISCOUS_REGOLITH != matEOS[matId]) {
+                
+               
+#if USE_MASS_WEIGHTED_DIFF
+                double tmp = -0.5 * p.m[j] / p.rho[i];
+#else
+                double tmp = -0.5 * p.m[j] / p.rho[j];
+#endif
 
-# if TENSORIAL_CORRECTION
+#if TENSORIAL_CORRECTION
                 // non-averaged: use particle i's own correction matrix only,
                 // consistent with reproducing 1st-order velocity gradients at particle i
-                for (e = 0; e < DIM; e++) {
-                    for (f = 0; f < DIM; f++) {
-                        edot[e][f] += 0.5 * p.m[j]/p.rho[i] *
-                            (dWdx_corr_i[f] * (-dv[e]) + dWdx_corr_i[e] * (-dv[f]));
-                        rdot[e][f] += 0.5 * p.m[j]/p.rho[i] *
-                            (dWdx_corr_i[f] * (-dv[e]) - dWdx_corr_i[e] * (-dv[f]));
+                for (int e = 0; e < DIM; e++) {
+                    for (int f = 0; f < DIM; f++) {
+                        edot[e][f] += tmp * (dv[e]*dWdx_corr_i[f] + dv[f]*dWdx_corr_i[e]);
+                        rdot[e][f] += tmp * (dv[e]*dWdx_corr_i[f] - dv[f]*dWdx_corr_i[e]);
                     }
                 }
-# else // NOT TENSORIAL_CORRECTION
-                tmp = -0.5*tmp/p.rho[i];
+#else // NOT TENSORIAL_CORRECTION
                 edot[0][0] += tmp*(dvx*dWdx[0] + dvx*dWdx[0]);
-#  if DIM > 1
+# if DIM > 1
                 edot[0][1] += tmp*(dvx*dWdx[1] + dvy*dWdx[0]);
                 edot[1][0] += tmp*(dvy*dWdx[0] + dvx*dWdx[1]);
                 edot[1][1] += tmp*(dvy*dWdx[1] + dvy*dWdx[1]);
-#  endif
-#  if DIM == 3
+# endif
+# if DIM == 3
                 edot[0][2] += tmp*(dvx*dWdx[2] + dvz*dWdx[0]);
                 edot[1][2] += tmp*(dvy*dWdx[2] + dvz*dWdx[1]);
                 edot[2][0] += tmp*(dvz*dWdx[0] + dvx*dWdx[2]);
                 edot[2][1] += tmp*(dvz*dWdx[1] + dvy*dWdx[2]);
                 edot[2][2] += tmp*(dvz*dWdx[2] + dvz*dWdx[2]);
-#  endif
+# endif
                 rdot[0][0] += tmp*(dvx*dWdx[0] - dvx*dWdx[0]);
-#  if DIM > 1
+# if DIM > 1
                 rdot[0][1] += tmp*(dvx*dWdx[1] - dvy*dWdx[0]);
                 rdot[1][0] += tmp*(dvy*dWdx[0] - dvx*dWdx[1]);
                 rdot[1][1] += tmp*(dvy*dWdx[1] - dvy*dWdx[1]);
-#  endif
-#  if DIM == 3
+# endif
+# if DIM == 3
                 rdot[0][2] += tmp*(dvx*dWdx[2] - dvz*dWdx[0]);
                 rdot[1][2] += tmp*(dvy*dWdx[2] - dvz*dWdx[1]);
                 rdot[2][0] += tmp*(dvz*dWdx[0] - dvx*dWdx[2]);
                 rdot[2][1] += tmp*(dvz*dWdx[1] - dvy*dWdx[2]);
                 rdot[2][2] += tmp*(dvz*dWdx[2] - dvz*dWdx[2]);
-#  endif // DIM == 3
-# endif // TENSORIAL_CORRECTION
+# endif // DIM == 3
+#endif // TENSORIAL_CORRECTION
             } // not EOS_TYPE_VISCOUS_REGOLITH
 #endif // SOLID
+
 
             pij = 0.0;
 #if ARTIFICIAL_VISCOSITY
@@ -623,7 +623,7 @@ __global__ void internalForces(int *interactions) {
 #   endif
 #  else
 #   if TENSORIAL_CORRECTION
-                    accelsj[d] = p.m[j] * (sigma_j[d][dd]+sigma_i[d][dd])/(p.rho[i]*p.rho[j]) * 0.5 * (dWdx_corr_i[dd] + dWdx_corr_j[dd]);
+                    accelsj[d] = p.m[j] * (sigma_j[d][dd]* dWdx_corr_j[dd] + sigma_i[d][dd] * dWdx_corr_i[dd])/(p.rho[i]*p.rho[j]);
 #   else
                     accelsj[d] = p.m[j] * (sigma_j[d][dd]+sigma_i[d][dd])/(p.rho[i]*p.rho[j]) *dWdx[dd];
 #   endif
@@ -700,7 +700,7 @@ __global__ void internalForces(int *interactions) {
 #  if SML_CORRECTION
             for (d = 0; d < DIM; d++) {
 #   if TENSORIAL_CORRECTION
-                accelsj[d] =  -p.m[j] * ((p.p[i]+p.p[j])/(p.sml_omega[i]*p.rho[i]*p.sml_omega[j]*p.rho[j])) * 0.5 * (dWdx_corr_i[d] + dWdx_corr_j[d]);
+                accelsj[d] =  -p.m[j] * ((p.p[i] * dWdx_corr_i[d] + p.p[j] * dWdx_corr_j[d])/(p.sml_omega[i]*p.rho[i]*p.sml_omega[j]*p.rho[j]));
 #   else
                 accelsj[d] =  -p.m[j] * ((p.p[i]+p.p[j])/(p.sml_omega[i]*p.rho[i]*p.sml_omega[j]*p.rho[j])) * dWdx[d];
 #   endif
@@ -709,7 +709,7 @@ __global__ void internalForces(int *interactions) {
 #  else
             for (d = 0; d < DIM; d++) {
 #   if TENSORIAL_CORRECTION
-                accelsj[d] =  -p.m[j] * ((p.p[i]+p.p[j])/(p.rho[i]*p.rho[j])) * 0.5 * (dWdx_corr_i[d] + dWdx_corr_j[d]);
+                accelsj[d] =  -p.m[j] * ((p.p[i] * dWdx_corr_i[d] + p.p[j] * dWdx_corr_j[d])/(p.rho[i]*p.rho[j]));
 #   else
                 accelsj[d] =  -p.m[j] * ((p.p[i]+p.p[j])/(p.rho[i]*p.rho[j])) * dWdx[d];
 #   endif
@@ -736,21 +736,19 @@ __global__ void internalForces(int *interactions) {
 #   endif
 # endif
 
+#if USE_MASS_WEIGHTED_DIFF
+            double weight = p.m[j];
+#else
+            double weight = p.rho[i] * p.m[j] / p.rho[j];
+#endif
 
 #if SOLID
-            // use old version, not Frank Ott's
-            //drhodt += p.m[j]*vvnablaW;
-            // density integration stuff
-            // see Frank Ott's thesis for details
-            //drhodt += p.m[i]*vvnablaW;
-            // Randles and Libersky's version (1996)
-            drhodt += p.rho[i]/p.rho[j] * p.m[j] * vvnablaW;
-
+    drhodt += weight * vvnablaW;
 #else // HYDRO now
 # if SML_CORRECTION 
             drhodt += p.m[j]*vvnablaW;
 # else
-            drhodt += p.rho[i]/p.rho[j] * p.m[j] * vvnablaW;
+            drhodt += weight * vvnablaW;
 # endif // SML_CORRECTION
 #endif // SOLID
 
@@ -780,15 +778,15 @@ __global__ void internalForces(int *interactions) {
                 for (dd = 0; dd < DIM; dd++) {
 #  if (SPH_EQU_VERSION == 1)
 #   if TENSORIAL_CORRECTION
-                    dedt += 0.5 * p.m[j] * (p_rhs.sigma[stressIndex(i,d,dd)]/(p.rho[i]*p.rho[i]) * dWdx_corr_i[dd] + p_rhs.sigma[stressIndex(j,d,dd)]/(p.rho[j]*p.rho[j]) * dWdx_corr_j[dd]) * dv[d];
+                    dedt -= 0.5 * p.m[j] * (p_rhs.sigma[stressIndex(i,d,dd)]/(p.rho[i]*p.rho[i]) * dWdx_corr_i[dd] + p_rhs.sigma[stressIndex(j,d,dd)]/(p.rho[j]*p.rho[j]) * dWdx_corr_j[dd]) * dv[d];
 #   else
-                    dedt += 0.5 * p.m[j] * (p_rhs.sigma[stressIndex(i,d,dd)]/(p.rho[i]*p.rho[i]) + p_rhs.sigma[stressIndex(j,d,dd)]/(p.rho[j]*p.rho[j])) * dv[d] * dWdx[dd];
+                    dedt -= 0.5 * p.m[j] * (p_rhs.sigma[stressIndex(i,d,dd)]/(p.rho[i]*p.rho[i]) + p_rhs.sigma[stressIndex(j,d,dd)]/(p.rho[j]*p.rho[j])) * dv[d] * dWdx[dd];
 #   endif
 #  elif (SPH_EQU_VERSION == 2)
 #   if TENSORIAL_CORRECTION
-                    dedt += 0.5 * p.m[j] * (p_rhs.sigma[stressIndex(i,d,dd)] + p_rhs.sigma[stressIndex(j,d,dd)])/(p.rho[i]*p.rho[j]) * dv[d] * 0.5 * (dWdx_corr_i[dd] + dWdx_corr_j[dd]);
+                    dedt -= 0.5 * p.m[j] * (p_rhs.sigma[stressIndex(i,d,dd)] * dWdx_corr_i[dd] + p_rhs.sigma[stressIndex(j,d,dd)] * dWdx_corr_j[dd])/(p.rho[i]*p.rho[j]) * dv[d];
 #   else
-                    dedt += 0.5 * p.m[j] * (p_rhs.sigma[stressIndex(i,d,dd)] + p_rhs.sigma[stressIndex(j,d,dd)])/(p.rho[i]*p.rho[j]) * dv[d] * dWdx[dd];
+                    dedt -= 0.5 * p.m[j] * (p_rhs.sigma[stressIndex(i,d,dd)] + p_rhs.sigma[stressIndex(j,d,dd)])/(p.rho[i]*p.rho[j]) * dv[d] * dWdx[dd];
 #   endif
 #endif
 #if DEBUG_MISC

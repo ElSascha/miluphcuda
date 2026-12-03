@@ -405,20 +405,6 @@ void rightHandSide()
     totalTime += time[timerCounter++];
 #endif
 
-#if (NAVIER_STOKES || BALSARA_SWITCH || INVISCID_SPH)
-# if DEBUG_RHS_RUNTIMES
-    cudaEventRecord(start, 0);
-# endif
-    cudaVerifyKernel((CalcDivvandCurlv<<<numberOfMultiprocessors * 4, NUM_THREADS_128>>>(
-                    interactions)));
-# if DEBUG_RHS_RUNTIMES
-    cudaEventRecord(stop, 0);
-    cudaEventSynchronize(stop);
-    cudaEventElapsedTime(&time[timerCounter], start, stop);
-    printf("duration div v and curl v: %.7f ms\n", time[timerCounter]);
-    totalTime += time[timerCounter++];
-# endif
-#endif
 
 #if SIRONO_POROSITY
 # if DEBUG_RHS_RUNTIMES
@@ -577,6 +563,21 @@ void rightHandSide()
     totalTime += time[timerCounter++];
 # endif
 //    cudaVerifyKernel((printTensorialCorrectionMatrix<<<1,1>>>( interactions)));
+#endif
+
+#if (NAVIER_STOKES || BALSARA_SWITCH || INVISCID_SPH)
+# if DEBUG_RHS_RUNTIMES
+    cudaEventRecord(start, 0);
+# endif
+    cudaVerifyKernel((CalcDivvandCurlv<<<numberOfMultiprocessors * 4, NUM_THREADS_128>>>(
+                    interactions)));
+# if DEBUG_RHS_RUNTIMES
+    cudaEventRecord(stop, 0);
+    cudaEventSynchronize(stop);
+    cudaEventElapsedTime(&time[timerCounter], start, stop);
+    printf("duration div v and curl v: %.7f ms\n", time[timerCounter]);
+    totalTime += time[timerCounter++];
+# endif
 #endif
 
 #if VISCOUS_REGOLITH

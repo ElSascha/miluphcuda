@@ -1,3 +1,4 @@
+#ifndef _PARAMETER_H
 #define _PARAMETER_H
 
 // Dimension of the problem

@@ -131,11 +131,10 @@ __device__ int max_Matrix(double M[DIM][DIM], int *e, int *f, double *elmax)
  * help function for the jacobi method
  * returns: M' = A^T M A, and A_ef = s = -A_ef, A_ee = A_ff = c
  */
-__device__ void rotate_matrix(volatile double m[DIM][DIM], volatile double c, volatile double s, volatile int e,
-volatile int f)
+__device__ void rotate_matrix(double m[DIM][DIM], double c, double s, int e, int f)
 {
     int i, j;
-    volatile double mprime[DIM][DIM];
+    double mprime[DIM][DIM];
 
     /* first copy the matrix */
     for (i = 0; i < DIM; i++)

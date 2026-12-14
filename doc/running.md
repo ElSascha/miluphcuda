@@ -128,7 +128,9 @@ file.
 
 With `GRAVITATING_POINT_MASSES`, the point masses are read from `<string>.XXXX.mass` (or `<string>.XXXX.mass.h5`), one
 line per point mass: position (DIM), velocity (DIM), mass, `rmin`, `rmax`. SPH particles closer than `rmin` or farther
-than `rmax` from a point mass are removed from the simulation (or accreted, see `PARTICLE_ACCRETION`).
+than `rmax` from a point mass are removed from the simulation (or accreted, see `PARTICLE_ACCRETION`). The check is
+done after each complete time step, so all substeps of a step see the same particles; outside `rmax` a particle feels
+no force of the point mass already during the step.
 
 ## Output files
 
@@ -205,10 +207,12 @@ are not in the file start from zero; miluphcuda warns about this (e.g. for the p
 | `nakamura` | laboratory impact experiment of Nakamura & Fujiwara (1991), Grady-Kipp fragmentation |
 | `gravity_merging` | merging of self-gravitating bodies |
 | `gravity_quadrupole` | accuracy and cost of the tree self-gravity (monopole, quadrupole, opening of softened nodes) in 3D and 2D against direct summation; `run.sh` builds its own executables, no copying of `parameter.h` |
-| `viscously_spreading_ring` | viscously spreading ring (Speith & Kley 2003), Navier-Stokes |
+| `viscously_spreading_ring` | viscously spreading ring (Speith & Kley 2003), Navier-Stokes with constant ν (own `boundary.cu`: central star) |
 
 Copy the `parameter.h` of a test case to `include/` (and the `boundary.cu` to `src/` where present), recompile,
-and follow the instructions in the directory.
+and follow the instructions in the directory. These files are complete copies of `include/parameter.h` and
+`src/boundary.cu` with the settings and boundary conditions of the test; when switches are added to
+`include/parameter.h` or the kernels in `src/boundary.cu` change, the copies have to be updated as well.
 
 ## Pre- and postprocessing tools
 

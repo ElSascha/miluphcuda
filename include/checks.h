@@ -238,6 +238,14 @@
 # error You set PALPHA_RETURN_MAPPING but not PALPHA_POROSITY in parameter.h.
 #endif
 
+#if EPSALPHA_POROSITY && !defined(EPSALPHA_ELASTIC_RELOADING)
+# warning EPSALPHA_ELASTIC_RELOADING is not defined in parameter.h, the old eps-alpha model (alpha integrated, no compaction history) is used. Add 'define EPSALPHA_ELASTIC_RELOADING 1' (see include/parameter.h).
+#endif
+
+#if EPSALPHA_POROSITY && SOLID && !STRESS_EPSALPHA_POROSITY
+# warning EPSALPHA_POROSITY with SOLID but STRESS_EPSALPHA_POROSITY 0 (or not defined): the deviatoric stress and the plasticity do not see the distention.
+#endif
+
 #if PALPHA_RETURN_MAPPING && !PALPHA_ELASTIC_RELOADING
 # error PALPHA_RETURN_MAPPING requires PALPHA_ELASTIC_RELOADING 1 in parameter.h.
 #endif
@@ -261,6 +269,15 @@
 # ifndef INVISCID_SPH_START_ALPHA_MIN
 #  define INVISCID_SPH_START_ALPHA_MIN 0
 # endif
+#endif
+
+// defaults for parameter.h files from before GRAVITY_QUADRUPOLE and GRAVITY_OPEN_SOFTENED_NODES, both are also
+// used outside of #if (miluph.cu)
+#ifndef GRAVITY_QUADRUPOLE
+# define GRAVITY_QUADRUPOLE 0
+#endif
+#ifndef GRAVITY_OPEN_SOFTENED_NODES
+# define GRAVITY_OPEN_SOFTENED_NODES 0
 #endif
 
 #if (MORE_OUTPUT || MORE_ANEOS_OUTPUT) && !HDF5IO

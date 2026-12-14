@@ -30,6 +30,8 @@
 #include "pressure.h"
 #include "linalg.h"
 #include "viscosity.h"
+#include "kdk.h"
+#include "epsalpha.h"
 
 
 
@@ -293,11 +295,21 @@ __global__ void internalForces(int *interactions) {
     double accels[DIM];
     double accelsj[DIM];
     double accelshearj[DIM];
+#if KDK_COMPATIBLE
+    /* pair accelerations for the compatible energy update of kdk, see kdk.h */
+    double accels_before[DIM];
+    int64_t pidx = 0;
+#endif
 
     inc = blockDim.x * gridDim.x;
     for (i = threadIdx.x + blockIdx.x * blockDim.x; i < numRealParticles; i += inc) {
 
         matId = p_rhs.materialId[i];
+#if KDK_COMPATIBLE
+        /* no pair accelerations unless the neighbour loop below is reached */
+        if (kdkPairsWActive)
+            kdkPairsW.n[i] = 0;
+#endif
 #if SOLID
         /* set before any of the continue statements below, so that skipped particles
            do not integrate uninitialized rates */
@@ -433,6 +445,10 @@ __global__ void internalForces(int *interactions) {
         fi = fabs(p_rhs.divv[i]) / (fabs(p_rhs.divv[i]) + curli + eps_balsara*p.cs[i]/p.h[i]);
 #endif
 
+#if KDK_COMPATIBLE
+        if (kdkPairsWActive)
+            kdkPairsW.n[i] = numInteractions;
+#endif
         // THE MAIN SPH LOOP FOR ALL INTERNAL FORCES
         // loop over interaction partners for SPH sums
         for (k = 0; k < numInteractions; k++) {
@@ -440,6 +456,17 @@ __global__ void internalForces(int *interactions) {
             // the interaction parotner
             interactions_index = (int64_t)i * MAX_NUM_INTERACTIONS + k;
             j = interactions[interactions_index];
+#if KDK_COMPATIBLE
+            /* stays KDK_PAIR_NONE with a_ij = 0 if the partner is skipped (continue below) */
+            if (kdkPairsWActive) {
+                pidx = kdkPairsW.off[i] + k;
+                kdkPairsW.j[pidx] = KDK_PAIR_NONE;
+                for (d = 0; d < DIM; d++) {
+                    kdkPairsW.a[pidx*DIM + d] = 0.0;
+                    accels_before[d] = accels[d];
+                }
+            }
+#endif
 
             for (d = 0; d < DIM; d++) {
                 accelsj[d] = 0.0;
@@ -1081,6 +1108,21 @@ __global__ void internalForces(int *interactions) {
 
 #endif // INTEGRATE ENERGY
 
+#if KDK_COMPATIBLE
+            /* all contributions of j to the acceleration of i are in accels by now */
+            if (kdkPairsWActive) {
+                for (d = 0; d < DIM; d++) {
+                    kdkPairsW.a[pidx*DIM + d] = accels[d] - accels_before[d];
+                }
+                kdkPairsW.j[pidx] = j;
+                if (j >= numRealParticles || boundia)
+                    kdkPairsW.j[pidx] = KDK_PAIR_EXTERNAL;
+# if VIRTUAL_WALLS
+                if (matIdj >= 0 && matWallType[matIdj])
+                    kdkPairsW.j[pidx] = KDK_PAIR_EXTERNAL;
+# endif
+            }
+#endif
         } // neighbors loop end
 
         ax = accels[0];
@@ -1134,6 +1176,13 @@ __global__ void internalForces(int *interactions) {
         /* density change rate for the distention evolution below; it has to be taken before p.drhodt is
            set to zero for density_via_kernel_sum, otherwise there is no compaction from drho/dt at all */
         double drhodt_palpha = p.drhodt[i];
+#endif
+
+#if EPSALPHA_POROSITY
+        /* volumetric strain rate of the eps-alpha model, nabla.v = -(1/rho) drho/dt with the continuity equation of
+           this rhs; taken before p.drhodt is set to zero for density_via_kernel_sum. The integral of this rate is
+           ln(rho_0/rho), independent of SOLID or HYDRO. */
+        double divv_eps = -p.drhodt[i] / p.rho[i];
 #endif
 
 #if INTEGRATE_DENSITY
@@ -1232,20 +1281,30 @@ __global__ void internalForces(int *interactions) {
         }
 #endif
 
-#if EPSALPHA_POROSITY
+#if EPSALPHA_POROSITY && EPSALPHA_ELASTIC_RELOADING
+        /* The strain is the integral of the trace of the strain rate, for compression and expansion. The distention is
+           not integrated but evaluated from the state, alpha = alpha_cc(min(eps_v, eps_hist)), see epsalpha.h and
+           calculatePressure(). dalpha_epspordt is the rate at which the compaction proceeds (only for a particle at its
+           compaction history), as a measure for the time step limits of the integrators. */
+        if (matEOS[matId] == EOS_TYPE_EPSILON) {
+            p.depsilon_vdt[i] = divv_eps;
+            p.dalpha_epspordt[i] = 0.0;
+            if (divv_eps < 0.0 && p.epsilon_v[i] <= p_rhs.epsilon_v_hist[i])
+                p.dalpha_epspordt[i] = epsalpha_dcrushcurve(p.epsilon_v[i], matId) * divv_eps;
+        } else {
+            p.dalpha_epspordt[i] = 0.0;
+            p.depsilon_vdt[i] = 0.0;
+        }
+#elif EPSALPHA_POROSITY
         /* calculate the change in epsilon and alpha per time */
         if (matEOS[matId] == EOS_TYPE_EPSILON) {
             double dalpha_epspordeps = 0.0;
-            p.depsilon_vdt[i] = 0.0;
-            int f;
             double kappa = matporepsilon_kappa[matId];
             double alpha_0 = matporepsilon_alpha_0[matId];
             double eps_e = matporepsilon_epsilon_e[matId];
             double eps_x = matporepsilon_epsilon_x[matId];
             double eps_c = matporepsilon_epsilon_c[matId];
-            for (f = 0; f < DIM; f++) {
-                p.depsilon_vdt[i] += edot[f][f];
-            }
+            p.depsilon_vdt[i] = divv_eps;
             if (p.alpha_epspor[i] <= 1.0) {
                 p.dalpha_epspordt[i] = 0.0;
                 p.alpha_epspor[i] = 1.0;
@@ -1372,12 +1431,22 @@ __global__ void internalForces(int *interactions) {
                                                    + dSdt_rot
                                                    - 1.0 / p.alpha_jutzi[i] * p.S[stressIndex(i,d,e)] * p.dalphadt[i];
 #  endif
-                    } else {
+                    } else
+# endif
+# if EPSALPHA_POROSITY && STRESS_EPSALPHA_POROSITY
+                    if (matEOS[matId] == EOS_TYPE_EPSILON) {
+                        /* as for the p-alpha model (f = 1 branch above): p.S holds S/alpha with the matrix deviator S,
+                           d(S/alpha)/dt = (1/alpha) dS/dt - (S/alpha) (1/alpha) dalpha/dt. dalpha_epspordt is the
+                           rate of alpha_cc(min(eps_v, eps_hist)), zero during elastic unloading and reloading. */
+                        p.dSdt[stressIndex(i,d,e)] = 1.0 / p.alpha_epspor[i] * p.dSdt[stressIndex(i,d,e)]
+                                                   + dSdt_rot
+                                                   - 1.0 / p.alpha_epspor[i] * p.S[stressIndex(i,d,e)]
+                                                     * p.dalpha_epspordt[i];
+                    } else
+# endif
+                    {
                         p.dSdt[stressIndex(i,d,e)] += dSdt_rot;
                     }
-# else
-                    p.dSdt[stressIndex(i,d,e)] += dSdt_rot;
-# endif
                 }
             }
 

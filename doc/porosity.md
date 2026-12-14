@@ -121,6 +121,31 @@ the time step: with too large steps the particles overshoot or lag behind the cr
 
 and check the result with `utils/postprocessing/p_alpha_model/p_alpha_convergence.py`.
 
+The loading criterion dP > 0 (Jutzi et al. 2008, eq. 23) is discretised differently by the integrators: with
+`-I rk2_adaptive`, α is integrated only if the pressure at the end of the step is larger than at its beginning, and
+otherwise kept; with `-I kdk`, the sign of dα/dt at the beginning and at the end of the step decides (dα/dt = 0 for
+unloading, `internal_forces.cu`), so every compressive phase of a noisy flow compacts. Without
+`PALPHA_ELASTIC_RELOADING`, a particle below the crush curve then compacts further whenever P > p_e. In
+`test_cases/porous_impact` (`PALPHA_ELASTIC_RELOADING 0`) kdk gives 1.7 times the compacted and 2.3 times the ejected
+mass of rk2_adaptive, while with `PALPHA_RETURN_MAPPING 1` both agree within 3 % (compacted) and 10 % (ejected mass).
+Use the return mapping with kdk; kdk prints a warning otherwise. `test_cases/porous_shock` compares the variants with
+the analytical solution of a 1D compaction shock, `test_cases/porous_crush` with the quasi-static compression of
+pumice from which its crush curve was fitted (Jutzi et al. 2008, Sect. 5.2).
+
+The explicit integration has a second weakness: if the pressure jumps in one step beyond p_s, where the crush curve is
+flat (dα/dP = 0), α freezes. At the first contact of a collision the pressure rises elastically to about ρ c u, far
+above p_s for a highly porous material. In `test_cases/porous_shock`, kdk without the return mapping therefore did not
+compact at all at u_p = 100 m/s (with `PALPHA_ELASTIC_RELOADING 1`) or left the material next to the contact uncompacted
+(without it); rk2_adaptive with -Q 1e-3 left particles up to 0.3 above the crush curve, with -Q 1e-4 its error control
+mostly avoided it. With the pumice of Jutzi et al. (2009), rk2_adaptive without the reloading check left particles up to
+2 above the crush curve, and two runs aborted with particles on top of each other. In the compression of pumice of Jutzi
+et al. (2008, Sect. 5.2, `test_cases/porous_crush`), from which its crush curve was fitted, it ratcheted with
+rk2_adaptive to an alpha 70 % (in units of alpha_0 - 1) below the curve. The return mapping is not affected and
+reproduces this case. In `test_cases/porous_impact`, rk2_adaptive with the return mapping gives the same results for -Q
+1e-3, 1e-4 and 1e-5 (except for 6 % in the small damage of the boulders), without it the ejecta mass above 100 m/s
+changes by 13 %. The return mapping is therefore recommended for new simulations with either integrator; the explicit
+integration is kept for comparison with earlier work.
+
 **Return mapping (`PALPHA_RETURN_MAPPING 1`, cms_devel).** α is not integrated. For each evaluated state, α is
 determined from ρ and e: if the state with the distention α_hist of the last accepted step lies beyond the crush curve,
 α is the root of α − α_cc(P_s(αρ, e)/α) in [1, α_hist] (Newton iteration with bisection safeguard); otherwise α =
@@ -150,6 +175,14 @@ group; `cs_porous` is set to the matrix sound speed of the new medium. The crush
 * Sirono model, modified by Geretshauser et al. (`SIRONO_POROSITY`, EOS type 10), for highly porous aggregates of
   dust; parameters `porsirono_*`.
 * ε-α model (`EPSALPHA_POROSITY`, EOS type 11, Wünnemann et al. 2006), compaction as function of the volumetric
-  strain; parameters `porepsilon_*`, `utils/postprocessing/eps_alpha_model/` for diagnostics.
+  strain; parameters `porepsilon_*`, `utils/postprocessing/eps_alpha_model/` for diagnostics. With
+  `EPSALPHA_ELASTIC_RELOADING 1` (cms_devel) α = α_cc(min ε_v) over the history of the particle, i.e. compaction is
+  irreversible and elastic reloading does not change α; ε_v is integrated from div v = −(dρ/dt)/ρ (ε_v = ln(ρ_0/ρ)).
+  Sound speed: the matrix sound speed at the matrix state, c_s(αρ, e) of the Tillotson EOS, which is dP/dρ at constant
+  α; an optional `cs_porous` < sqrt(A/ρ_0) reduces it linearly in α (factor cs_porous/sqrt(A/ρ_0) at α = α_0). For
+  SOLID, `STRESS_EPSALPHA_POROSITY 1` (default) treats the deviatoric stress as for the p-alpha model: S/α with the
+  matrix deviator S, shear modulus G/α in the plasticity; when α is set to
+  the algebraic value after an accepted step, p.S is rescaled so that the matrix deviator S is kept. Test case: `test_cases/porous_epsalpha` (written but not
+  yet run, 1D HYDRO only).
 
 These are less tested than the p-alpha model.

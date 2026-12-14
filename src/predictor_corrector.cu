@@ -552,7 +552,14 @@ __global__ void setTimestep(double *forcesPerBlock, double *courantPerBlock, dou
         }
 
         if (p.depsilon_vdt[i] != 0) {
+# if EPSALPHA_ELASTIC_RELOADING
+            /* eps_v is the total strain and may pass through zero during unloading; the scale is the largest
+               compaction of the history, not the current value */
+            temp = SAFETY_FIRST * (fmax(fabs(p.epsilon_v[i]), fabs(p_rhs.epsilon_v_hist[i])) + epsilon_vmin_d)
+                / fabs(p.depsilon_vdt[i]);
+# else
             temp = SAFETY_FIRST * (fabs(p.epsilon_v[i])+epsilon_vmin_d)/fabs(p.depsilon_vdt[i]);
+# endif
             dtepsilon_v = min(temp, dtepsilon_v);
         }
 #endif
@@ -598,7 +605,7 @@ __global__ void setTimestep(double *forcesPerBlock, double *courantPerBlock, dou
             sharedArtVisc[i] = dtartvisc = min(dtartvisc, sharedArtVisc[k]);
 #endif
 #if INVISCID_SPH
-            sharedav_alpha[i] = dtav_alpha = min(dtav_alpha, sharedav_alpha[i]);
+            sharedav_alpha[i] = dtav_alpha = min(dtav_alpha, sharedav_alpha[k]);
 #endif
         }
     }

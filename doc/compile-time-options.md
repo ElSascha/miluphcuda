@@ -105,6 +105,8 @@ See [porosity.md](porosity.md) for the p-alpha model.
 | `PALPHA_RETURN_MAPPING` | 0 | **cms_devel.** Determine α from ρ and e by solving the crush-curve condition (return mapping) instead of integrating dα/dt. α then follows the crush curve independently of the time step. Needs `PALPHA_ELASTIC_RELOADING 1`. |
 | `SIRONO_POROSITY` | 0 | Sirono model modified by Geretshauser et al. (EOS type 10) |
 | `EPSALPHA_POROSITY` | 0 | ε-α model of Wünnemann et al. (2006) (EOS type 11) |
+| `EPSALPHA_ELASTIC_RELOADING` | 1 | **cms_devel.** Compaction history for the ε-α model: α = α_cc(min ε_v) is evaluated from the state (history array `epsilon_v_hist`, committed after each accepted step, initialised from α of the input file by the inverse crush curve), pores do not heal and reloading is elastic. 0: old behaviour (α integrated, ε_v sums up the compression only). Needs `EPSALPHA_POROSITY 1`. |
+| `STRESS_EPSALPHA_POROSITY` | 1 | **cms_devel.** SOLID with the ε-α model: the deviatoric stress depends on α as for `STRESS_PALPHA_POROSITY` (S/α, shear modulus G/α in the plasticity). |
 
 ### ANEOS
 
@@ -192,6 +194,7 @@ code units differ strongly from SI.
 | `KDK_USE_DAMAGE_LIMIT` | 1 | limit the change of the DIM-root of the tensile damage per step to `KDK_MAX_DAMAGE_CHANGE` (0.15) |
 | `KDK_MAX_ALPHA_CHANGE` | 1e-2 | limit the change of α per step (only with time integration of α, i.e. without `PALPHA_RETURN_MAPPING`) |
 | `KDK_SMALLEST_DT` | 1e-16 | the run is aborted if dt falls below |
+| `KDK_COMPATIBLE_ENERGY` | 1 | with `INTEGRATE_ENERGY`: change e by exactly the work of the pair forces of the kicks (Owen 2014, compatible energy), total energy conserved to round-off; memory for the pair accelerations of two rhs (DIM doubles and one int per interaction each) |
 
 ### src/kernel.cu (tensorial correction)
 

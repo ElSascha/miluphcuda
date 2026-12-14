@@ -141,6 +141,20 @@
 // Requires TENSORIAL_CORRECTION, SPH_EQU_VERSION 1 and the old school correction scheme in kernel.cu.
 #define TENSORIAL_CORRECTION_CONSERVE_ANGULAR_MOMENTUM 1
 
+// Instead of using the straightforward kernel gradient correction ( ∇f = V_i * (f_i * B_i - f_j * B_j)∇W_ij) use the reversed version
+// for 0th order and 1st order consistency of the kernel gradient ( ∇f = V_i * (f_i * B_j + f_j * B_i)∇W_ij). 
+// The reversed version is more stable for some test cases, but it is not guaranteed to be better in general. 
+// Please check the first lines of kernel.cu to choose the approach for linear consistency if your simulation outcomes look strange 
+// (USE_OLDSCHOOL_KERNEL_GRADIENT_CORRECTION_SCHEME is the default and should provide the best results, though).
+#define REVERSE_KERNEL_GRADIENT_CORRECTION 0
+
+// Particle B-relaxation (PR) scheme, following the approach of Sugiura & Inutsuka (2016, MNRAS 457, 3021). 
+// The PR scheme is a technique to improve the accuracy of the SPH approximation by relaxing the particle distribution.
+// Unsure full 0th order conisistency for the kernel gradient. 
+#define PARTICLE_RELAXATION 0
+
+// The correction matrix B_i and B_j are calculated with respect to the material
+#define FSI_SPH 0
 
 
 // Available plastic flow conditions:

@@ -1,0 +1,5 @@
+python cube_distro.py -n 21 -L 1.0 --solid --rho 2700 --vel_mode "constant" -f "$WORKSPACE/runs/01_rhs_baseline_no_jitter/data/divp.0000"
+
+python cube_distro.py -n 21 -L 1.0 --solid --rho 2700 --vel_mode "constant" -f "$WORKSPACE/runs/01_rhs_baseline_jitter/data/divv.0000" --jitter 0.25
+
+python cube_distro.py -n 21 -L 1.0 --solid --rho 2800 --vel_mode "zero" -f "$WORKSPACE/runs/01_rhs_baseline_jitter/data/gradp.0000" --jitter 0.25

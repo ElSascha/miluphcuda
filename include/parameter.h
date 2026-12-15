@@ -40,7 +40,7 @@
 
 // integrate the energy equation
 // when setting up a SOLID simulation with Tillotson or ANEOS, it must be set to 1
-#define INTEGRATE_ENERGY 1
+#define INTEGRATE_ENERGY 0
 
 // integrate the continuity equation
 // if set to 0, the density will be calculated using the standard SPH sum \sum_i m_j W_ij
@@ -84,7 +84,7 @@
 // after a per-material transition time, the EOS is switched to a low-sound-speed
 // linear medium so that the CFL condition allows much larger timesteps.
 // Only meaningful for the late stage of low-velocity granular flow.
-#define FAST_INTEGRATION_SCHEME 1
+#define FAST_INTEGRATION_SCHEME 0
 
 
 // Choose the SPH representation to solve the momentum and energy equation:
@@ -101,7 +101,7 @@
 #define ARTIFICIAL_STRESS 0
 
 // standard SPH alpha/beta viscosity
-#define ARTIFICIAL_VISCOSITY 1
+#define ARTIFICIAL_VISCOSITY 0
 // Balsara switch: lowers the artificial viscosity in regions without shocks
 #define BALSARA_SWITCH 0
 
@@ -123,7 +123,7 @@
 // for linear consistency
 // add tensorial correction tensor to dSdt calculation -> better conservation of angular momentum
 // please check the first lines of kernel.cu to choose the approach for linear consistency if your simulation outcomes look strange (USE_OLDSCHOOL_KERNEL_GRADIENT_CORRECTION_SCHEME is the default and should provide the best results, though)
-#define TENSORIAL_CORRECTION 1
+#define TENSORIAL_CORRECTION 0
 
 // Apply the tensorial correction also to the velocity gradient in the continuity equation.
 // Set to 0 to use the raw kernel gradient for drhodt while keeping the correction in the
@@ -139,7 +139,7 @@
 // matrix is still reset (see kernel.cu). The velocity gradient stays exact for linear velocity fields, except at
 // particles with a scaled or reset matrix.
 // Requires TENSORIAL_CORRECTION, SPH_EQU_VERSION 1 and the old school correction scheme in kernel.cu.
-#define TENSORIAL_CORRECTION_CONSERVE_ANGULAR_MOMENTUM 1
+#define TENSORIAL_CORRECTION_CONSERVE_ANGULAR_MOMENTUM 0
 
 // Instead of using the straightforward kernel gradient correction ( ∇f = V_i * (f_i * B_i - f_j * B_j)∇W_ij) use the reversed version
 // for 0th order and 1st order consistency of the kernel gradient ( ∇f = V_i * (f_i * B_j + f_j * B_i)∇W_ij). 
@@ -232,7 +232,7 @@
 //       For more detailed modeling including crack growth (FRAGMENTATION) use the regular COLLINS_PLASTICITY above.
 //       Unlike in (4), Y decreases to zero for p < 0 (with slope = 1, i.e., zero at -cohesion).
 //       In addition, a negative-pressure cap limits negative pressures to the zero of the yield strength curve (at -cohesion).
-#define COLLINS_PLASTICITY_SIMPLE 1
+#define COLLINS_PLASTICITY_SIMPLE 0
 //       MURDOCH_ENVELOPE: with COLLINS_PLASTICITY_SIMPLE, replace the yield strength curve by the nonlinear
 //       (hyperbolic) Mohr-Coulomb envelope of Maksimovic (1989, 1991) with true cohesion, as used by
 //       Murdoch et al. (2026, PSJ 7, 240):
@@ -272,8 +272,8 @@
 
 // Porosity models:
 // p-alpha model implemented following Jutzi (200x); if in doubt activate both of the following options
-#define PALPHA_POROSITY 1         // pressure depends on distention
-#define STRESS_PALPHA_POROSITY 1  // deviatoric stress is also affected by distention
+#define PALPHA_POROSITY 0        // pressure depends on distention
+#define STRESS_PALPHA_POROSITY 0  // deviatoric stress is also affected by distention
 // The factor f (Jutzi et al. 2008, eq. 44) relates the velocity divergence of the matrix to that
 // of the porous material. Jutzi applies it to the whole of Hooke's law, including the Jaumann
 // rotation terms (his eqs. 45/48). Set to 0 to apply f only to the volumetric part, which leaves
@@ -289,7 +289,7 @@
 // been unloaded lies below the crush curve, alpha < alpha_cc(P), and reloads elastically until its pressure
 // reaches the crush curve again.
 // Set to 0 for the formulation of Jutzi et al. (2008), e.g. for comparisons with the Bern SPH code.
-#define PALPHA_ELASTIC_RELOADING 1
+#define PALPHA_ELASTIC_RELOADING 0
 // A particle counts as below the crush curve only if alpha < alpha_cc(P) - PALPHA_ELASTIC_RELOADING_TOL.
 // This only guards the tie alpha == alpha_cc(P) of a particle on the crush curve against round-off.
 #define PALPHA_ELASTIC_RELOADING_TOL 1e-6
@@ -334,9 +334,9 @@
 //   or
 //   INTEGRATE_SML if you want to additionally integrate an ODE for the sml, following the ansatz by Benz:
 //                 d sml / dt  = sml/DIM * 1/rho  \nabla velocity
-#define VARIABLE_SML 1
+#define VARIABLE_SML 0
 #define FIXED_NOI 0
-#define INTEGRATE_SML 1
+#define INTEGRATE_SML 0
 // read sml for each particle from input file (instead of using a single, material-specific one from material.cfg)
 // (if VARIABLE_SML is not set the individual smls remain constant)
 #define READ_INITIAL_SML_FROM_PARTICLE_FILE 1
@@ -358,7 +358,7 @@
 // one particle (given by MAX_NUM_INTERACTIONS), then its smoothing length will be set to 0
 // and the simulation continues. It will be announced on *stdout* when this happens
 // if set to 0, the simulation stops in such a case unless DEAL_WITH_TOO_MANY_INTERACTIONS is used
-#define TOO_MANY_INTERACTIONS_KILL_PARTICLE 1
+#define TOO_MANY_INTERACTIONS_KILL_PARTICLE 0
 // important switch: if the simulations yields at some point too many interactions for
 // one particle (given by MAX_NUM_INTERACTIONS), then its smoothing length will be lowered until
 // the interactions are lower than MAX_NUM_INTERACTIONS

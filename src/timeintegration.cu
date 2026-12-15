@@ -292,9 +292,16 @@ void timeIntegration()
 #if GRAVITATING_POINT_MASSES && REMOVAL_LOG
     init_removal_log();
 #endif
-    integrator();
+    if (numberOfTimesteps == 0){
+        rightHandSide();
+        copyToHostAndWriteToFile(startTimestep, startTimestep +1);
+    }
+    else{
+        integrator();
+    }
 #if GRAVITATING_POINT_MASSES && REMOVAL_LOG
     free_removal_log();
 #endif
     endIntegration();
 }
+

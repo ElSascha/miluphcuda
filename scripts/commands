@@ -1,0 +1,7 @@
+python3 plot_error_slice.py -f "$WORKSPACE/runs/01_rhs_baseline_no_jitter/data/data.0001.h5" --mode "divv" --target_divv 0.0 -o "$WORKSPACE/runs/01_rhs_baseline_no_jitter/plots/xy_plane_error.png" 
+
+python3 plot_error_slice.py -f "$WORKSPACE/runs/01_rhs_baseline_no_jitter/data/data.0001.h5" --mode "divv" --target_divv 0.0 -o "$WORKSPACE/runs/01_rhs_baseline_no_jitter/plots/divv_xy_plane_error.png" --log_error --label_fontsize 18 --title_fontsize 20 --tick_fontsize 15 --title "2D slice of a constant velocity field" --heatmap_fontsize 18 --tick_heatmap_fontsize 15
+
+python3 plot_error_slice.py -f "$WORKSPACE/runs/01_rhs_baseline_jitter/data/divv.0001.h5" --mode "divv" --slice_method "index" --target_divv 0.0 -o "$WORKSPACE/runs/01_rhs_baseline_jitter/plots/divv_jittered_xy_plane_error.png" --log_error --label_fontsize 18 --title_fontsize 20 --tick_fontsize 15 --title "2D slice of a constant velocity field with a jittered distribution" --heatmap_fontsize 18 --tick_heatmap_fontsize 15
+
+python3 plot_error_slice.py -f "$WORKSPACE/runs/01_rhs_baseline_jitter/data/gradp.0001.h5" --mode "gradp" --slice_method "index" --target_vec 0.0 0.0 0.0 -o "$WORKSPACE/runs/01_rhs_baseline_jitter/plots/gradp_const_jittered_xy_plane_error.png" --log_error --label_fontsize 18 --title_fontsize 20 --tick_fontsize 15 --title "2D slice of a constant pressure field with a jittered distribution" --heatmap_fontsize 18 --tick_heatmap_fontsize 15

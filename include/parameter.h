@@ -150,11 +150,40 @@
 
 // Particle B-relaxation (PR) scheme, following the approach of Sugiura & Inutsuka (2016, MNRAS 457, 3021). 
 // The PR scheme is a technique to improve the accuracy of the SPH approximation by relaxing the particle distribution.
-// Unsure full 0th order conisistency for the kernel gradient. 
+// Ensures full 0th order conisistency for the kernel gradient. 
 #define PARTICLE_RELAXATION 0
 
-// The correction matrix B_i and B_j are calculated with respect to the material
+// FSISPH formulation following Pearl, Raskin & Owen (2022):
+// Uses global volumetric KGC (m_j/rho_j) in momentum (unity-based 1/(rho_i*rho_j)),
+// continuity, and primary energy equations with an HLLC interface velocity v_*.
+// A separate material-local KGC matrix (same-material neighbours only, a_ij = 1) is used
+// for the velocity gradient in Hooke's law (dS/dt) and for the thermal energy gradient
+// in the second-order artificial conduction.
+// Requires TENSORIAL_CORRECTION 1, TENSORIAL_CORRECTION_CONSERVE_ANGULAR_MOMENTUM 0,
+// and SHEPARD_CORRECTION 0.
 #define FSI_SPH 0
+
+// HLLC second-order pressure diffusion coefficient epsilon_v for same-material pairs (Eq. 47; default 0.1, 0 = off)
+#define FSI_SPH_EPSILON_V 0.1
+
+// Material-local second-order artificial conduction (Eqs. 73-75, default epsilon_u = 0.1; requires INTEGRATE_ENERGY)
+#define FSI_SPH_ARTIFICIAL_CONDUCTION 1
+#define FSI_SPH_EPSILON_U 0.1
+
+// Second-order artificial viscosity of Frontiere et al. (2017) with van Leer limiter (Eqs. 68-72;
+// uses material alpha = C_l, beta = C_q from material.cfg, paper defaults: C_l = 1.0, C_q = 2.0)
+#define FSI_SPH_SECOND_ORDER_AV 1
+
+// Interface decoupling for separating dissimilar or fully-damaged materials (Sec. 4.3.1: b_ij < thresh, p < 0, expanding)
+#define FSI_SPH_INTERFACE_DECOUPLING 1
+#define FSI_SPH_DECOUPLE_THRESH 0.01
+
+// Optional slip interface model reducing artificial viscosity at smooth material interfaces (Sec. 4.4, Eqs. 52-56).
+// Which material pairs have slip is configured in material.cfg (off by default, only needed e.g. for fluid-solid slip).
+#define FSI_SPH_SLIP 0
+
+// Modified density sum with m_* = m_i for dissimilar materials (Eq. 51; applies to materials with density_via_kernel_sum = 1)
+#define FSI_SPH_MODIFIED_DENSITY_SUM 1
 
 
 // Available plastic flow conditions:

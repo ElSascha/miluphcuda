@@ -885,6 +885,26 @@ int init_allocate_memory(void)
 	//cudaVerify(cudaMalloc((void**)&p_device.tensorialCorrectiondWdrr, MAX_NUM_INTERACTIONS * maxNumberOfParticles * sizeof(double)));
 #endif
 
+#if FSI_SPH
+    cudaVerify(cudaMalloc((void**)&p_device.localTensorialCorrectionMatrix, memorySizeForStress));
+    cudaVerify(cudaMalloc((void**)&p_device.gradP, memorySizeForParticles * DIM));
+    cudaVerify(cudaMemset(p_device.gradP, 0, memorySizeForParticles * DIM));
+# if FSI_SPH_ARTIFICIAL_CONDUCTION
+    cudaVerify(cudaMalloc((void**)&p_device.gradE, memorySizeForParticles * DIM));
+    cudaVerify(cudaMemset(p_device.gradE, 0, memorySizeForParticles * DIM));
+# endif
+# if FSI_SPH_SECOND_ORDER_AV
+    cudaVerify(cudaMalloc((void**)&p_device.gradV_prev, memorySizeForStress));
+    cudaVerify(cudaMemset(p_device.gradV_prev, 0, memorySizeForStress));
+# endif
+# if FSI_SPH_SLIP
+    cudaVerify(cudaMalloc((void**)&p_device.interfaceNormal, memorySizeForParticles * DIM));
+    cudaVerify(cudaMemset(p_device.interfaceNormal, 0, memorySizeForParticles * DIM));
+    cudaVerify(cudaMalloc((void**)&p_device.interfaceSmoothness, memorySizeForParticles));
+    cudaVerify(cudaMemset(p_device.interfaceSmoothness, 0, memorySizeForParticles));
+# endif
+#endif
+
 #if SHEPARD_CORRECTION
 	cudaVerify(cudaMalloc((void**)&p_device.shepard_correction, memorySizeForParticles));
 #endif
@@ -1405,6 +1425,21 @@ int free_memory()
 #if TENSORIAL_CORRECTION
 	cudaVerify(cudaFree(p_device.tensorialCorrectionMatrix));
 	//cudaVerify(cudaFree(p_device.tensorialCorrectiondWdrr));
+#endif
+
+#if FSI_SPH
+    cudaVerify(cudaFree(p_device.localTensorialCorrectionMatrix));
+    cudaVerify(cudaFree(p_device.gradP));
+# if FSI_SPH_ARTIFICIAL_CONDUCTION
+    cudaVerify(cudaFree(p_device.gradE));
+# endif
+# if FSI_SPH_SECOND_ORDER_AV
+    cudaVerify(cudaFree(p_device.gradV_prev));
+# endif
+# if FSI_SPH_SLIP
+    cudaVerify(cudaFree(p_device.interfaceNormal));
+    cudaVerify(cudaFree(p_device.interfaceSmoothness));
+# endif
 #endif
 
 #if SHEPARD_CORRECTION

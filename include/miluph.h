@@ -292,6 +292,21 @@ struct Particle {
     int *materialId0; ///< the initial materialID of the sph particle
     int *depth; ///< the depth in the tree where the particle is located
     int *deactivate_me_flag; ///< flag to organise deactivation of particles after integration step
+
+#if FSI_SPH
+    double *localTensorialCorrectionMatrix; ///< material-local KGC matrix (DIM*DIM per particle, p_rhs only)
+    double *gradP;                          ///< pressure gradient (DIM per particle, p_rhs only)
+# if FSI_SPH_ARTIFICIAL_CONDUCTION
+    double *gradE;                          ///< material-local specific thermal energy gradient (DIM per particle, p_rhs only)
+# endif
+# if FSI_SPH_SECOND_ORDER_AV
+    double *gradV_prev;                     ///< velocity gradient of previous step (DIM*DIM per particle, p_rhs only)
+# endif
+# if FSI_SPH_SLIP
+    double *interfaceNormal;                ///< unit interface normal n_i (DIM per particle, p_rhs only)
+    double *interfaceSmoothness;            ///< interface smoothness beta_i (1 per particle, p_rhs only)
+# endif
+#endif
 };  // end 'struct Particle'
 
 /// struct for a gravitating pointmass
